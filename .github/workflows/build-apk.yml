@@ -53,6 +53,28 @@ jobs:
           if [ ! -d android ]; then npx cap add android; fi
           npx cap sync android
 
+      # Capacitor's generated AndroidManifest declares no location
+      # permission, so the WebView geolocation request fails silently:
+      # no system prompt, no fix, no error shown. Inject foreground
+      # location permissions (idempotent) so Android asks the user.
+      - name: Add location permissions to AndroidManifest
+        working-directory: capacitor
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path('android/app/src/main/AndroidManifest.xml')
+          s = p.read_text()
+          perms = [
+              '<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />',
+              '<uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />',
+          ]
+          for perm in perms:
+              if perm not in s:
+                  s = s.replace('<application', perm + '\n    <application', 1)
+          p.write_text(s)
+          print('location permissions present:', all(x in s for x in perms))
+          PY
+
       - name: Build debug APK
         working-directory: capacitor/android
         run: ./gradlew assembleDebug --no-daemon
