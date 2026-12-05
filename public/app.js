@@ -275,6 +275,14 @@ async function refreshLive() {
   try {
     const data = await api('/api/location', { action: 'getliveteam' });
     S.riders = data.riders || [];
+    // A teammate I can newly see means my team just changed (e.g. an
+    // approval went through) — my stored location's sharedWith list is
+    // stale for them, so re-share my position right now instead of
+    // waiting up to 5 minutes for the next stationary update.
+    const mates = new Set(S.riders.filter((r) => !r.isMe).map((r) => r.username));
+    const gained = [...mates].some((u) => !(S._seenMates || (S._seenMates = new Set())).has(u));
+    S._seenMates = mates;
+    if (gained && S.myPos && S.deliveryOn) sendLocation(S.myPos, true);
     renderRiders();
     const me = S.riders.find((r) => r.isMe);
     $('profileKm').textContent = me ? fmtKm(me.todayKm) : '০ কি.মি.';
@@ -557,7 +565,7 @@ async function loadTeam() {
       li.innerHTML = '<span><strong>' + escapeHtml(r.name) + '</strong> <span class="muted">@' + escapeHtml(r.fromUsername) + '</span></span>';
       const wrap = document.createElement('span'); wrap.className = 'row-actions';
       const ok = document.createElement('button'); ok.className = 'btn small primary'; ok.type = 'button'; ok.textContent = 'অনুমোদন';
-      ok.onclick = async () => { await api('/api/join', { action: 'respondtorequest', from: r.fromUsername, decision: 'approve' }); loadTeam(); refreshLive(); };
+      ok.onclick = async () => { await api('/api/join', { action: 'respondtorequest', from: r.fromUsername, decision: 'approve' }); loadTeam(); refreshLive(); if (S.myPos) sendLocation(S.myPos, true); };
       const no = document.createElement('button'); no.className = 'btn small'; no.type = 'button'; no.textContent = 'প্রত্যাখ্যান';
       no.onclick = async () => { await api('/api/join', { action: 'respondtorequest', from: r.fromUsername, decision: 'reject' }); loadTeam(); };
       wrap.append(ok, no); li.appendChild(wrap);
