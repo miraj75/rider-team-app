@@ -1,0 +1,38 @@
+apply plugin: 'com.android.library'
+
+android {
+    namespace 'com.ciaoitaly.riderteam.bg'
+    compileSdk 34
+
+    defaultConfig {
+        // Must not exceed the app's minSdk (23, from the generated
+        // variables.gradle) or the manifest merger fails the build.
+        // All API 26+/29+ calls in the code are guarded by SDK checks.
+        minSdk 23
+        targetSdk 34
+        versionCode 1
+        versionName '1.0.0'
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+repositories {
+    google()
+    mavenCentral()
+}
+
+dependencies {
+    implementation project(':capacitor-android')
+    implementation 'androidx.core:core:1.15.0'
+    implementation 'com.google.android.gms:play-services-location:21.3.0'
+}
