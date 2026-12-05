@@ -32,15 +32,16 @@ jobs:
 
       # NOTE: do NOT use android-actions/setup-android here — it fails on
       # current runners. GitHub-hosted ubuntu-latest already ships the
-      # Android SDK (ANDROID_HOME set, sdkmanager on PATH); the next step
-      # installs the packages we need.
+      # Android SDK (ANDROID_HOME set by the runner image, sdkmanager under
+      # cmdline-tools/latest/bin). Do NOT set ANDROID_HOME via an env: block
+      # using ${{ env.ANDROID_HOME }} — that expression is empty unless the
+      # variable is defined in the workflow, and would wipe the runner's
+      # value. Let steps inherit the machine environment instead.
       - name: Install Android SDK packages
         run: |
-          yes | sdkmanager --licenses
-          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0"
-        env:
-          ANDROID_HOME: ${{ env.ANDROID_HOME }}
-          ANDROID_SDK_ROOT: ${{ env.ANDROID_SDK_ROOT }}
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses
+          "$SDKMANAGER" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
 
       - name: Install Capacitor dependencies
         working-directory: capacitor
@@ -55,9 +56,6 @@ jobs:
       - name: Build debug APK
         working-directory: capacitor/android
         run: ./gradlew assembleDebug --no-daemon
-        env:
-          ANDROID_HOME: ${{ env.ANDROID_HOME }}
-          ANDROID_SDK_ROOT: ${{ env.ANDROID_SDK_ROOT }}
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
