@@ -30,9 +30,10 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
+      # NOTE: do NOT use android-actions/setup-android here — it fails on
+      # current runners. GitHub-hosted ubuntu-latest already ships the
+      # Android SDK (ANDROID_HOME set, sdkmanager on PATH); the next step
+      # installs the packages we need.
       - name: Install Android SDK packages
         run: |
           yes | sdkmanager --licenses
