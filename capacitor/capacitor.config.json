@@ -1,1 +1,9 @@
-{"appId":"com.ciaoitaly.riderteam","appName":"Rider Team","server":{"cleartext":false,"url":"https://rider-team-app.pages.dev"},"webDir":"www"}
+{
+  "appId": "com.ciaoitaly.riderteam",
+  "appName": "Rider Team",
+  "server": {
+    "cleartext": false,
+    "url": "https://rider-team-app.web.app"
+  },
+  "webDir": "www"
+}
