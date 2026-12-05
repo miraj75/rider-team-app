@@ -14,7 +14,7 @@ import {
 } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js';
 import {
   getFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc, addDoc,
-  collection, query, where, getDocs, runTransaction,
+  collection, query, where, getDocs, runTransaction, arrayUnion,
 } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
 import { firebaseConfig } from './firebase-config.js';
 
@@ -67,6 +67,12 @@ export function createFirebaseStore() {
       },
       async update(coll, id, partial) {
         await updateDoc(ref(coll, id), partial);
+      },
+      // Append one value to an array field without reading the doc first
+      // (needed for cross-user notifications: only the owner may read
+      // their notifications doc, but anyone may append to `items`).
+      async union(coll, id, field, value) {
+        await updateDoc(ref(coll, id), { [field]: arrayUnion(value) });
       },
       async delete(coll, id) {
         await deleteDoc(ref(coll, id));
