@@ -78,7 +78,7 @@ Expected URL (project id `rider-team-app`):
 ## 5. APK (automatic, once the code is on `main`)
 
 Every push to `main` triggers the GitHub Actions workflow
-`.github/workflows/build-apk.yml`: it installs Node 20 + JDK 17 +
+`.github/workflows/build-apk.yml`: it installs Node 20 + JDK 21 +
 Android SDK 34, regenerates the Capacitor Android project, runs
 `./gradlew assembleDebug`, and commits the APK to
 `releases/RiderTeamApp-debug.apk` (with `[skip ci]` so it does not loop).
@@ -91,6 +91,75 @@ Install on Android: download the file → tap it → allow "Install unknown
 apps" for the browser/files app if asked → Install. It is a **debug**
 (unsigned) APK: fine for sideloading and testing. A signed release build
 for the Play Store needs signing keys set up later.
+
+## 6. Background location (app closed / phone locked)
+
+The APK's WebView stops running JavaScript when the app is
+backgrounded, so the foreground engine in `public/app.js` cannot keep
+sharing. A **local Capacitor plugin** (`plugins/rider-background-location/`,
+wired through `capacitor/package.json` as a `file:` dependency) runs a
+native Android foreground service that sends fixes itself:
+
+- **Plugin** (`RiderBackgroundLocationPlugin.java`): `start/stop/
+  isRunning`, runtime-permission requests (fine, then background), and
+  the two Settings screens Android requires (see §7).
+- **Service** (`RiderLocationService.java`): `START_STICKY`, persistent
+  Bengali notification ("Rider Team — লোকেশন শেয়ার চালু আছে", with a
+  Stop action), restarts after a reboot (`BootReceiver`, params kept in
+  app-private `SharedPreferences`).
+- **Fixes** (`FirestoreRest.java`): `FusedLocationProviderClient`,
+  60 s interval / 30 s fastest / 25 m displacement, high accuracy.
+  Each fix PATCHes `locations/{uid}` and appends a track point to
+  `tracks/{uid_YYYY-MM-DD}` through the Firestore REST API with the
+  user's own ID token (refreshed via the Secure Token API on expiry),
+  recomputing `sharedWith` fresh every fix — the same shapes and the
+  same ≥10 m / ≥45 s track gate as the web `updateLocation`. It also
+  sends the same `nearby` notification items as the web client when a
+  teammate comes within the alert radius (5-minute cooldown per
+  teammate). No `firestore.rules` change was needed: the service writes
+  only the user's own docs, exactly as the rules allow.
+- **JS wiring** (`public/app.js` + `public/firebase-adapter.js`):
+  turning Delivery ON requests fine location, then background
+  location, then battery-optimisation exemption, then starts the
+  service with the user's tokens (from `auth.currentUser`). Turning it
+  OFF stops the service (best-effort final write sets
+  `deliveryOn=false`). On login, if the server location doc says
+  Delivery was ON (or a service was persisted as running), the toggle
+  is restored and the service restarts. If the plugin is absent
+  (plain web / desktop), the app works exactly as before,
+  foreground-only, with zero errors.
+- **Battery:** the service only runs while Delivery is ON. 60 s /
+  25 m updates cost roughly ~1–2%/hour in practice (one GPS fix +
+  a few small HTTPS requests per minute); the foreground engine is
+  unchanged and may also send while the app is open — a small, bounded
+  duplication.
+- **Build:** `npx cap sync` picks the plugin up automatically
+  (verified locally: `capacitor.settings.gradle` includes
+  `:rider-background-location`, `capacitor.plugins.json` lists the
+  plugin class). The workflow's manifest step also injects
+  `ACCESS_BACKGROUND_LOCATION`, `FOREGROUND_SERVICE`,
+  `FOREGROUND_SERVICE_LOCATION`, `RECEIVE_BOOT_COMPLETED` and
+  `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`. The Java was **not**
+  compiled on the dev VM (no JDK/Android SDK there) — the CI
+  `assembleDebug` run is the compile gate; check it before handing
+  the APK to riders.
+
+## 7. Phone-side steps (each rider, once)
+
+Background sharing needs two Android permissions that no dialog can
+grant on its own:
+
+1. **Location → "Allow all the time":** turn Delivery ON → allow the
+   location dialog → when the app opens Settings, choose
+   **Location → Allow all the time** ("সবসময় অনুমতি দিন"), then come
+   back to the app — it retries the start automatically. (Android 10
+   shows the choice in a dialog; Android 11+ only in Settings.)
+2. **Battery optimisation off:** the app opens the system prompt
+   ("Allow app to always run in background?") — tap **Allow**. Without
+   this, Android may kill the service while the phone is idle.
+3. Keep Delivery ON. The notification "Rider Team — লোকেশন শেয়ার
+   চালু আছে" in the status bar means background sharing is running;
+   its "বন্ধ করুন" action stops it.
 
 ## Notes / honest limits
 
