@@ -1,0 +1,211 @@
+package com.ciaoitaly.riderteam.bg;
+
+import android.Manifest;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.net.Uri;
+import android.os.Build;
+import android.os.PowerManager;
+import android.provider.Settings;
+
+import androidx.core.content.ContextCompat;
+
+import com.getcapacitor.JSObject;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.CapacitorPlugin;
+import com.getcapacitor.annotation.Permission;
+import com.getcapacitor.annotation.PermissionCallback;
+
+/**
+ * Capacitor bridge for the Rider Team background location service.
+ *
+ * Methods (called from public/app.js via window.Capacitor):
+ *   start({uid, username, idToken, refreshToken, apiKey, alertRadius})
+ *   stop() / isRunning()
+ *   requestFineLocation() / requestBackgroundLocation()
+ *   openBatteryOptimizationSettings() / openAppSettings()
+ *
+ * The service itself (RiderLocationService) does the work; this class
+ * only validates + persists the start parameters, asks for runtime
+ * permissions, and opens the two Settings screens Android requires:
+ * location "Allow all the time" (Android 11+ shows no dialog for
+ * background location — the user must pick it in Settings) and the
+ * "ignore battery optimisations" prompt (otherwise Android may kill
+ * the service while the phone is idle).
+ */
+@CapacitorPlugin(
+        name = "RiderBackgroundLocation",
+        permissions = {
+                @Permission(
+                        strings = {
+                                Manifest.permission.ACCESS_FINE_LOCATION,
+                                Manifest.permission.ACCESS_COARSE_LOCATION
+                        },
+                        alias = "fine"),
+                @Permission(
+                        strings = { Manifest.permission.ACCESS_BACKGROUND_LOCATION },
+                        alias = "background")
+        }
+)
+public class RiderBackgroundLocationPlugin extends Plugin {
+
+    static final String PREFS = "rider-team-bg";
+    static final String KEY_RUNNING = "running";
+
+    private SharedPreferences prefs() {
+        return getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    @PluginMethod
+    public void start(PluginCall call) {
+        String uid = call.getString("uid");
+        String username = call.getString("username");
+        String idToken = call.getString("idToken");
+        String refreshToken = call.getString("refreshToken");
+        String apiKey = call.getString("apiKey");
+        Integer alertRadius = call.getInt("alertRadius", 500);
+        if (uid == null || username == null || idToken == null || refreshToken == null || apiKey == null) {
+            call.reject("start: uid, username, idToken, refreshToken and apiKey are required");
+            return;
+        }
+        prefs().edit()
+                .putBoolean(KEY_RUNNING, true)
+                .putString("uid", uid)
+                .putString("username", username)
+                .putString("idToken", idToken)
+                .putString("refreshToken", refreshToken)
+                .putString("apiKey", apiKey)
+                .putInt("alertRadius", alertRadius != null ? alertRadius : 500)
+                .apply();
+        Intent intent = new Intent(getContext(), RiderLocationService.class);
+        intent.setAction(RiderLocationService.ACTION_START);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            getContext().startForegroundService(intent);
+        } else {
+            getContext().startService(intent);
+        }
+        JSObject ret = new JSObject();
+        ret.put("started", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void stop(PluginCall call) {
+        prefs().edit().putBoolean(KEY_RUNNING, false).apply();
+        getContext().stopService(new Intent(getContext(), RiderLocationService.class));
+        JSObject ret = new JSObject();
+        ret.put("stopped", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void isRunning(PluginCall call) {
+        boolean persisted = prefs().getBoolean(KEY_RUNNING, false);
+        JSObject ret = new JSObject();
+        ret.put("running", RiderLocationService.sRunning || persisted);
+        ret.put("persisted", persisted);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void requestFineLocation(PluginCall call) {
+        if (hasFineLocation()) {
+            JSObject ret = new JSObject();
+            ret.put("granted", true);
+            call.resolve(ret);
+            return;
+        }
+        requestPermissionForAlias("fine", call, "fineLocationCallback");
+    }
+
+    @PermissionCallback
+    private void fineLocationCallback(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("granted", hasFineLocation());
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void requestBackgroundLocation(PluginCall call) {
+        // Below Android 10 there is no separate background-location
+        // permission: fine location covers the background too.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            JSObject ret = new JSObject();
+            ret.put("granted", hasFineLocation());
+            call.resolve(ret);
+            return;
+        }
+        if (hasBackgroundLocation()) {
+            JSObject ret = new JSObject();
+            ret.put("granted", true);
+            call.resolve(ret);
+            return;
+        }
+        requestPermissionForAlias("background", call, "backgroundLocationCallback");
+    }
+
+    @PermissionCallback
+    private void backgroundLocationCallback(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("granted", hasBackgroundLocation());
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void openBatteryOptimizationSettings(PluginCall call) {
+        try {
+            PowerManager pm = (PowerManager) getContext().getSystemService(Context.POWER_SERVICE);
+            String pkg = getContext().getPackageName();
+            if (pm != null && pm.isIgnoringBatteryOptimizations(pkg)) {
+                call.resolve();
+                return;
+            }
+            Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+            intent.setData(Uri.parse("package:" + pkg));
+            startActivitySafe(intent);
+            call.resolve();
+        } catch (Exception e) {
+            // Some OEM builds block the direct prompt — fall back to the
+            // battery-optimisation list screen.
+            try {
+                Intent intent = new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
+                startActivitySafe(intent);
+                call.resolve();
+            } catch (Exception e2) {
+                call.reject("cannot open battery settings");
+            }
+        }
+    }
+
+    @PluginMethod
+    public void openAppSettings(PluginCall call) {
+        Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+        intent.setData(Uri.parse("package:" + getContext().getPackageName()));
+        startActivitySafe(intent);
+        call.resolve();
+    }
+
+    private boolean hasFineLocation() {
+        return ContextCompat.checkSelfPermission(getContext(), Manifest.permission.ACCESS_FINE_LOCATION)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean hasBackgroundLocation() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return hasFineLocation();
+        return ContextCompat.checkSelfPermission(getContext(), Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void startActivitySafe(Intent intent) {
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (getActivity() != null) {
+            getActivity().startActivity(intent);
+        } else {
+            getContext().startActivity(intent);
+        }
+    }
+}
