@@ -4,7 +4,7 @@
  * Backend: Firebase (Auth + Firestore). Session is Firebase Auth, persisted
  * in the browser. See firebase-api.js.
  */
-import { CONFIGURED } from './firebase-config.js';
+import { CONFIGURED, firebaseConfig } from './firebase-config.js';
 import { createFirebaseStore } from './firebase-adapter.js';
 import { createRiderApi } from './firebase-api.js';
 
@@ -31,6 +31,8 @@ const S = {
   liveTimer: null,
   notifTimer: null,
   lastAlertKey: '',
+  _bgPlugin: null,      // native RiderBackgroundLocation plugin (Android only)
+  _bgPending: false,    // background start is waiting on a Settings choice
   map: null,
   historyMap: null,
   teamState: null,
@@ -161,10 +163,29 @@ function enterApp() {
   S.notifTimer = setInterval(loadNotifs, 30000);
   startGeoWatch();
   startEngine();
+  restoreBackgroundService();
+}
+
+/* If the server says Delivery was ON when the app was last used (or a
+ * background service was persisted as running), turn the toggle back ON
+ * and restart the service — e.g. after a phone reboot. */
+async function restoreBackgroundService() {
+  try {
+    const live = await api('/api/location', { action: 'getliveteam' });
+    const wasOn = !!(live.myLocation && live.myLocation.deliveryOn);
+    const running = await bgCall('isRunning');
+    if (wasOn || (running && running.running)) {
+      S.deliveryOn = true;
+      setDeliveryUI(true);
+      startEngine();
+      startBackgroundService();
+    }
+  } catch (e) { /* stay foreground-only */ }
 }
 
 $('logoutBtn').onclick = async () => {
   try { await api('/api/logout', {}); } catch (e) { /* ignore */ }
+  await stopBackgroundService();
   clearInterval(S.liveTimer); clearInterval(S.notifTimer); clearInterval(S.engineTimer);
   if (S.navWatch != null) navigator.geolocation.clearWatch(S.navWatch);
   location.reload();
@@ -314,20 +335,116 @@ function updateBadges(pending) {
   $('pendingBadge').classList.toggle('hidden', !pending);
 }
 
+/* ---------- background location (native foreground service, Android) ----------
+ * The APK's WebView stops running JS when the app is backgrounded, so the
+ * foreground engine above cannot keep sharing. The local Capacitor plugin
+ * "RiderBackgroundLocation" runs a native foreground service that sends
+ * fixes to Firestore itself. Everything here is guarded: on plain web
+ * (or if the plugin is missing) bgPlugin() returns null and the app
+ * works exactly as before, foreground-only, with zero errors. */
+function bgPlugin() {
+  if (typeof window === 'undefined' || !window.Capacitor) return null;
+  const Cap = window.Capacitor;
+  if (typeof Cap.registerPlugin !== 'function') return null;
+  if (!S._bgPlugin) {
+    try {
+      S._bgPlugin = Cap.registerPlugin('RiderBackgroundLocation', {
+        web: () => ({
+          start: async () => ({ started: false, reason: 'web' }),
+          stop: async () => ({ stopped: false, reason: 'web' }),
+          isRunning: async () => ({ running: false }),
+          requestFineLocation: async () => ({ granted: false }),
+          requestBackgroundLocation: async () => ({ granted: false }),
+          openBatteryOptimizationSettings: async () => ({}),
+          openAppSettings: async () => ({}),
+        }),
+      });
+    } catch (e) { return null; }
+  }
+  return S._bgPlugin;
+}
+
+async function bgCall(method, arg) {
+  const p = bgPlugin();
+  if (!p || typeof p[method] !== 'function') return null;
+  // Pass {} (never undefined) so the native bridge always gets an options object.
+  try { return await p[method](arg === undefined ? {} : arg); } catch (e) { console.warn('bg plugin ' + method + ' failed', e); return null; }
+}
+
+/** Start background sharing. Returns true only if the native service is running. */
+async function startBackgroundService() {
+  const plugin = bgPlugin();
+  if (!plugin) return false; // web/desktop: foreground only, as before
+  try {
+    // 1. Fine location first — shows the system dialog.
+    const fine = await bgCall('requestFineLocation');
+    if (!fine || fine.granted === false) {
+      toast('ব্যাকগ্রাউন্ড লোকেশন চালু হয়নি — লোকেশনের অনুমতি দিন।', 6000);
+      return false;
+    }
+    // 2. Background location. Android 11+ shows NO dialog for this —
+    // the user must pick "Allow all the time" in Settings, so we open
+    // the app's Settings page and retry when they come back.
+    const bg = await bgCall('requestBackgroundLocation');
+    if (!bg || bg.granted === false) {
+      S._bgPending = true;
+      toast('ব্যাকগ্রাউন্ডে লোকেশন শেয়ার করতে Settings → Location → "সবসময় অনুমতি দিন" (Allow all the time) বেছে নিন।', 9000);
+      await bgCall('openAppSettings');
+      return false;
+    }
+    S._bgPending = false;
+    // 3. Battery optimisation off, otherwise Android may kill the service.
+    await bgCall('openBatteryOptimizationSettings');
+    // 4. Tokens + start. The service refreshes the ID token itself.
+    const tokens = (typeof API.getAuthTokens === 'function') ? await API.getAuthTokens() : null;
+    if (!tokens) return false;
+    const res = await bgCall('start', {
+      uid: tokens.uid, username: S.user.username,
+      idToken: tokens.idToken, refreshToken: tokens.refreshToken,
+      apiKey: firebaseConfig.apiKey, alertRadius: S.radiusM,
+    });
+    if (res && res.started) {
+      toast('ব্যাকগ্রাউন্ড লোকেশন চালু — অ্যাপ বন্ধ থাকলেও টিম আপনাকে দেখতে পাবে।', 5000);
+      return true;
+    }
+    return false;
+  } catch (e) {
+    console.warn('background start failed', e);
+    return false;
+  }
+}
+
+async function stopBackgroundService() {
+  await bgCall('stop');
+  S._bgPending = false;
+}
+
+// If the user granted "Allow all the time" in Settings and came back,
+// retry the background start while Delivery is still ON.
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && S.deliveryOn && S._bgPending) startBackgroundService();
+});
+
 /* ---------- delivery toggle + geolocation + battery saver ---------- */
+function setDeliveryUI(on) {
+  const btn = $('deliveryToggle');
+  btn.classList.toggle('on', on);
+  btn.classList.toggle('off', !on);
+  btn.textContent = 'ডেলিভারি: ' + (on ? 'চালু' : 'বন্ধ');
+  btn.setAttribute('aria-pressed', String(on));
+  $('profileDelivery').textContent = on ? 'চালু' : 'বন্ধ';
+}
+
 $('deliveryToggle').onclick = async () => {
   S.deliveryOn = !S.deliveryOn;
-  const btn = $('deliveryToggle');
-  btn.classList.toggle('on', S.deliveryOn);
-  btn.classList.toggle('off', !S.deliveryOn);
-  btn.textContent = 'ডেলিভারি: ' + (S.deliveryOn ? 'চালু' : 'বন্ধ');
-  btn.setAttribute('aria-pressed', String(S.deliveryOn));
-  $('profileDelivery').textContent = S.deliveryOn ? 'চালু' : 'বন্ধ';
+  setDeliveryUI(S.deliveryOn);
   if (S.deliveryOn) {
     toast('ডেলিভারি চালু — আপনার অবস্থান টিমের সাথে শেয়ার হচ্ছে।');
     if (S.myPos) sendLocation(S.myPos, true);
+    startBackgroundService(); // fire and forget; foreground works even if this fails
   } else {
     toast('ডেলিভারি বন্ধ — আপনার অবস্থান আর শেয়ার হচ্ছে না।');
+    stopBackgroundService(); // fire and forget
     if (S.myPos) sendLocation(S.myPos, true); // one final update so server knows delivery is off
     refreshLive();
   }

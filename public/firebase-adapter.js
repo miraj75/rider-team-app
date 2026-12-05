@@ -54,6 +54,14 @@ export function createFirebaseStore() {
       currentUid() {
         return auth.currentUser ? auth.currentUser.uid : null;
       },
+      // Tokens for the native background service: it talks to Firestore
+      // REST directly, so it needs the user's ID token + refresh token.
+      // getIdToken() returns the cached token while it is still valid.
+      async getTokens() {
+        const u = auth.currentUser;
+        if (!u) return null;
+        return { uid: u.uid, idToken: await u.getIdToken(), refreshToken: u.refreshToken };
+      },
       onAuthChange(cb) {
         return onAuthStateChanged(auth, (u) => cb(u ? u.uid : null));
       },

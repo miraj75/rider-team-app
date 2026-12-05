@@ -549,5 +549,8 @@ export function createRiderApi(store) {
     getNotifications, markNotificationsRead,
     onAuthChange: auth.onAuthChange,
     currentUid: auth.currentUid,
+    // May be undefined on stores without token support (e.g. the Node
+    // mock store) — callers must guard with typeof === 'function'.
+    getAuthTokens: auth.getTokens,
   };
 }
