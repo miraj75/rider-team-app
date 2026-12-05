@@ -28,8 +28,10 @@ input, select { width: 100%; padding: .7rem .8rem; border: 1px solid var(--borde
 .btn.small { padding: .4rem .7rem; font-size: .85rem; }
 .btn:disabled { opacity: .5; cursor: default; }
 
-/* Top bar */
-.topbar { position: sticky; top: 0; z-index: 1000; display: flex; justify-content: space-between; align-items: center; padding: .6rem .8rem; background: #fff; border-bottom: 1px solid var(--border); }
+/* Top bar — extra top padding so it sits below the Android status bar
+   (network/time icons) instead of merging into it. safe-area-inset-top
+   is 0 in most Android WebViews, so the fixed part does the work. */
+.topbar { position: sticky; top: 0; z-index: 1000; display: flex; justify-content: space-between; align-items: center; padding: calc(env(safe-area-inset-top, 0px) + 1.7rem) .8rem .6rem; background: #fff; border-bottom: 1px solid var(--border); }
 .brand { font-weight: 700; font-size: 1.1rem; }
 .top-actions { display: flex; gap: .5rem; align-items: center; }
 .icon-btn { position: relative; font-size: 1.25rem; background: none; border: 1px solid var(--border); border-radius: 50%; width: 2.4rem; height: 2.4rem; cursor: pointer; }
