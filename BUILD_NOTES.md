@@ -1,83 +1,91 @@
-# BUILD NOTES — Rider Team, Cloudflare version (v1.1.0, 5 Dec 2026)
+# BUILD_NOTES — Rider Team on Firebase (v2.0.0, 5 Dec 2026)
 
-## What changed vs the Vercel version (v1.0.0)
+## What this is
 
-- **Host: Cloudflare Pages instead of Vercel.** Public URL is now
-  `https://rider-team-app.pages.dev` (deterministic: Pages project name
-  `rider-team-app`). No Vercel Blob, no `vercel.json`, no `api/` folder.
-- **Backend: one Worker file `_worker.js`** (Pages advanced mode) instead of
-  9 Vercel serverless functions. Same 9 routes, same 14 operations, same
-  request/response shapes — the frontend (`app.js`) is unchanged except for
-  its header comment.
-- **Storage: Workers KV** (one namespace, binding `RIDER_TEAM_KV`) instead of
-  Vercel Blob. Same key scheme (`user:<u>`, `session:<t>`, `team:<o>`,
-  `loc:<u>`, `track:<u>:<date>`, `notifs:<u>`).
-- **Passwords: PBKDF2-SHA256 via WebCrypto** (100,000 iterations, random
-  16-byte salt) instead of Node `crypto.scrypt`, which does not exist in the
-  Workers runtime. Stored format: `pbkdf2:<saltHex>:<hashHex>`.
-  Consequence: accounts from the Vercel draft do not carry over — but that
-  draft was never deployed, so there were no live users.
-- **Capacitor:** `server.url` is now `https://rider-team-app.pages.dev`
-  (was `https://rider-team-app.vercel.app`). Same app id
-  `com.ciaoitaly.riderteam`, same name "Rider Team".
-- **Days use UTC** on the server (Workers run on UTC; the Vercel draft did
-  too). History dates display in the phone's local time.
+Rebuild of the Rider Team app with **Firebase instead of Cloudflare**,
+at the user's word ("firebase দিয়ে করো"). Same features and same
+behaviour as the tested Cloudflare version (30/30), re-implemented on
+Firebase Auth + Firestore + Hosting (all free Spark plan, no card).
 
-## Repo state found on GitHub (verified 5 Dec 2026, ~18:32 CET)
+## Architecture decisions (and why)
 
-The user's upload to https://github.com/miraj75/rider-team-app is
-**incomplete and flattened** — it is NOT the code that was prepared:
+- **No backend server, no Cloud Functions.** The app is a static site
+  (`public/`) that talks to Firestore directly through the Firebase Web
+  SDK. This is the only design that fits the free Spark plan — Cloud
+  Functions need the Blaze plan. Consequence, stated honestly in
+  DEPLOY.md: the join/approve flow is enforced by the client API plus
+  Firestore rules (owner-only team writes, `sharedWith` reads), not by
+  a trusted server. A future Blaze-plan hardening step would move
+  approve/remove/location-write checks into Functions.
+- **Auth: Firebase Auth email/password, synthetic email.**
+  The user only ever enters username + password. The app maps
+  `username` → `username@riderteam.app` for Auth. Passwords are hashed
+  by Firebase Auth (scrypt) — no password hash lives in Firestore at
+  all (unlike the Cloudflare version, which stored PBKDF2 hashes).
+  Sessions are Firebase Auth persistence, not localStorage tokens.
+- **Username uniqueness:** a `usernames/{username}` claim doc, created
+  inside a Firestore transaction at signup, plus a rules clause that
+  forbids creating a claim that already exists (second layer).
+- **Team-only visibility via `sharedWith`.** Every location/track write
+  recomputes the writer's teammate uid list and stores it in the doc.
+  Rules allow reads by the owner or by uids in `sharedWith`. The client
+  API additionally only ever fetches teammates' docs.
+- **Same business rules as the Cloudflare version:** track point kept
+  only if moved ≥ 10 m or ≥ 45 s since the last point; live fix valid
+  < 10 min; proximity alert cooldown 5 min; stops = ≥ 3 min within
+  50 m; radius 200–1000 m (default 500); UTC day boundary.
+- **Hosting URL:** `https://rider-team-app.web.app` (project id
+  `rider-team-app`). This is the *expected* URL — it is only confirmed
+  once the project is actually created. `capacitor.config.json` and
+  `capacitor/www/index.html` already point there.
+- **Capacitor `android/` is excluded** (`.gitignore` + workflow):
+  CI regenerates it with `npx cap add android` + `cap sync`.
 
-- Present at repo root (2 commits: "Initial commit" 17:12 UTC,
-  "Add files via upload" 17:24 UTC): `README.md` (real) and `index.html`
-  (596 bytes — only a redirect to the never-deployed Vercel URL, NOT the
-  real 9,336-byte frontend), `style.css`, `BUILD_NOTES.md`, plus flattened
-  Android asset files (`AndroidManifest.xml`, `MainActivity.java`,
-  `ic_launcher*.png/xml`, `splash.png`, `strings.xml`, …) that belong in
-  `capacitor/android/app/src/main/…`.
-- **Missing entirely:** `app.js`, `api/` (all 9 files), `capacitor/`
-  (config, package.json), `.github/workflows/build-apk.yml`,
-  `package.json`, `vercel.json`, `scripts/`.
-- Consequence: as uploaded, the repo cannot deploy (no backend) and the
-  APK workflow never ran. The user must replace the repo contents with the
-  zip in `workspace/goals/goal/files/rider-team-app-cloudflare.zip`, which
-  preserves the folder structure. Upload it from a computer by dragging
-  the extracted folder onto the repo page (GitHub preserves structure on
-  desktop Chrome); phone "Upload files" flattened the folders last time.
-  `capacitor/android/` is deliberately NOT in the zip — CI regenerates it.
+## Tests — what was verified, and what was not
 
-## Test results (local, no credentials, no network)
+- `npm test` (`scripts/test-firebase.mjs`, in-memory mock store):
+  **34 passed, 0 failed.** Full flow: signup miraj + sakib →
+  duplicate username 409 → wrong password 401 → login + session →
+  join by username → pending → not visible before approval → approve
+  → member → 5 location posts → todayKm ≈ 0.55 km → live view matches
+  → history matches → nearby alert fires both ways + notification →
+  non-teammate history 403 → remove → invisible → logout → session
+  dead → no password stored in Firestore. Plus Firebase-specific
+  checks: username claim doc, synthetic-email Auth account, team docs
+  keyed by owner uid, `sharedWith` on location docs.
+- `scripts/test-emulator.mjs` (real Auth + Firestore emulators, incl.
+  rules checks: teammate read allowed, non-teammate/unauthenticated
+  read denied) could **not** run on this VM: the Firestore emulator's
+  transport is broken here — JS SDK gets `RST_STREAM` on every stream
+  and the emulator REST API returns `500 http2 exception` on every
+  request (the Auth emulator works fine; curl to the Firestore
+  endpoint returns 200, so the emulator is up — its HTTP layer is
+  what fails). This is an environment defect, not a code defect.
+  The file is included so the same checks can run on a normal machine.
+- Static checks passed: `node --check` on `firebase-api.js`,
+  `firebase-adapter.js`, `firebase-config.js`, `app.js`; local HTTP
+  serve returns 200 for `/`, `/app.js`, `/firebase-api.js`,
+  `/firebase-adapter.js`, `/firebase-config.js`.
+- **Not yet verified (needs the real project):** live Hosting URL,
+  production Firestore + rules, real-phone GPS behaviour, the GitHub
+  Actions Gradle APK build.
 
-- `node scripts/test-worker.mjs`: **30 passed, 0 failed.** Full flow:
-  signup miraj + sakib, duplicate username 409, wrong password 401, login +
-  getsession, join-by-username, pending count 1, NOT visible before
-  approval, approve, member listed, 5 location posts (delivery on),
-  todayKm 0.55 km, live view matches, history 5 points / 0.55 km / 0 stops,
-  proximity alert fires both ways + notification created, remove member,
-  no longer visible, logout kills the session (401), stored user has a
-  PBKDF2 hash and no plaintext password. Static `/` and `/app.js` serve 200.
-- `wrangler pages dev` (real runtime, local KV) + curl smoke test: GET /
-  → 200, signup ×2, join, approve, 5 location posts → todayKm 0.554 km,
-  getliveteam shows sakib at 0.55 km, history 5 points / 0.55 km. All pass.
-- One test expectation was corrected during testing (my arithmetic, not a
-  bug): 4 diagonal 0.001° hops are ~0.55 km, not ~0.44 km.
-- NOT verified (needs the Cloudflare connection): live Pages deploy,
-  production KV binding, Gradle APK build in GitHub Actions, GPS behaviour
-  on a real phone.
+## Status at handover (5 Dec 2026, evening)
 
-## Still blocked (needs the user / parent agent)
-
-1. **Cloudflare connector is `not_connected`.** Wrangler is also not
-   logged in (`wrangler whoami` → "You are not authenticated"). Deploy
-   needs the Cloudflare account connected once (one tap, connect URL is in
-   the parent agent's report), then: create KV namespace `rider-team-kv`,
-   create Pages project `rider-team-app` from the repo, bind KV as
-   `RIDER_TEAM_KV`, deploy. Full steps: DEPLOY.md.
-2. **GitHub push from here still fails 403** ("Resource not accessible by
-   integration") even though the App is set to All repositories. Do not
-   retry `push-files` blindly. The adapted code is delivered as
-   `rider-team-app-cloudflare.zip` for the user to upload (see "Repo state"
-   above for the flattening warning).
-3. **APK build** can only run after (a) the full code is in the repo and
-   (b) the Pages URL is live. The workflow then builds on push to `main`
-   and commits the APK to `releases/RiderTeamApp-debug.apk`.
+- ✅ Firebase code complete and tested (mock, 34/34) in
+  `~/workspace/rider-team-app-firebase/` (+ zip in the goal's files).
+- ❌ Firebase project NOT created — no Firebase connector exists and
+  a subagent cannot use the browser. The user must create it on their
+  phone (exact steps in DEPLOY.md §1–2) or the parent agent must do
+  it via a browser task.
+- ❌ NOT deployed to Firebase Hosting (needs the project + config).
+- ❌ Code NOT in the GitHub repo yet (connector push still 403;
+  needs the parent agent's browser upload route, as for the
+  Cloudflare version) — so the Actions APK workflow has not run and
+  **no APK exists yet**.
+- Expected next steps, in order: (1) create Firebase project +
+  enable Auth/Firestore, (2) paste web config into
+  `public/firebase-config.js`, (3) upload the code to
+  `miraj75/rider-team-app` (replacing the Cloudflare files, keeping
+  the same structure), (4) `firebase deploy`, (5) live smoke test,
+  (6) poll Actions for `releases/RiderTeamApp-debug.apk`.

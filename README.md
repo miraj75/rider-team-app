@@ -1,91 +1,78 @@
 # Rider Team — রাইডার টিম
 
-Bengali, mobile-first live-map app for delivery rider teams. Riders sign up,
-form teams by username, share live location only with teammates while delivery
-mode is on, get alerts when a teammate comes close, navigate to each other on
-real roads, and review each day's route and stops.
+Food-delivery rider team app for friends. Bengali UI, mobile-first,
+no build step. Free map, free backend, free hosting — no Google Maps
+key, no card.
 
-**No demo/fake riders.** The app starts empty — only real accounts exist.
+## Features
 
-**Host: Cloudflare Pages (free, no card, no API key).**
-Public URL: **https://rider-team-app.pages.dev**
-Backend: `_worker.js` (Pages advanced-mode Worker) + one Workers KV
-namespace (`RIDER_TEAM_KV`). No Vercel, no Google Maps key.
+- **Accounts:** sign up / log in with a name + unique username + password.
+  Firebase Auth hashes the password; the app never sees or stores it.
+  (The username is mapped internally to `username@riderteam.app` —
+  users never type an email.)
+- **Teams:** every rider gets their own team. Others join by typing the
+  owner's username; the owner approves (or rejects) in the Team tab.
+  Members can be removed; members can leave a team.
+- **Live map:** approved teammates see each other on a Leaflet +
+  OpenStreetMap map (free, no API key), with live distance and
+  moving/stopped status. Only teammates see you, only while Delivery
+  mode is ON and your fix is fresh (< 10 min).
+- **Proximity alerts:** when two teammates come within the radius
+  (200–1000 m, default 500 m), both get a notification —
+  e.g. "সাকিব তোমার কাছে আছে".
+- **Navigation:** tap a rider → Navigate draws the real road route
+  (free OSRM routing) with distance + ETA, plus a Google Maps link.
+- **Daily history:** per rider, per day — total km, route drawn on the
+  map, stops (≥ 3 min within 50 m), date picker.
+- **Battery saver:** adaptive tracking — still: update every 5 min
+  (or paused with saver on); moving: every 25 m / 45 s; far away:
+  low-accuracy, every 60 s. Delivery OFF stops tracking completely.
 
-## Features (বৈশিষ্ট্য)
+## Tech
 
-- **Auth** — sign up with name + unique username + password; log in with
-  username + password. Session token in `localStorage`. Passwords are hashed
-  server-side with PBKDF2-SHA256 via WebCrypto (100,000 iterations, random
-  salt); plaintext is never stored or logged. Session tokens are random
-  32-byte hex, server-side, 30-day expiry.
-- **Teams** — signing up auto-creates your own team. Team tab: rename your
-  team, copy-username button (`@username` শেয়ার করুন), member list, incoming
-  join requests with Approve / Reject, remove-member (owner only), leave-team,
-  outgoing requests with status (অপেক্ষমাণ / অনুমোদিত / প্রত্যাখ্যাত).
-- **Join by username** — enter another rider's username → join request →
-  that team owner approves → you become a member. No approval = no
-  membership, no location visibility.
-- **Live map** — Leaflet + OpenStreetMap tiles (free, no API key, no Google
-  Maps). Markers with rider names, live distance from me, moving/stopped
-  status, alert-radius circle (slider 200–1000 m, default 500 m). When two
-  teammates come within the radius, BOTH get an alert
-  ("সাকিব তোমার কাছে আছে") — in-app toast + bell badge + notification list.
-  Delivery-mode ON/OFF toggle: OFF = my location is not shared.
-- **Navigation** — tap a rider's profile → Navigate → the real road route
-  from you to them is drawn on the map (free OSRM routing, no key), with
-  distance + ETA, plus a link to open the route in Google Maps.
-- **Daily history** — per rider, per day: total km, route polyline on the
-  map, stop timeline (stayed ≥3 min within 50 m = 1 stop). Date picker.
-- **Battery saver** — adaptive location engine: still = updates almost stop,
-  moving = every 25 m / 45 s; delivery off = tracking fully off. Live panel
-  shows mode, next-update countdown and estimated battery use per hour.
+- Frontend: `public/` — plain JS (ES modules), Leaflet + OSM, OSRM.
+- Backend: Firebase Auth (email/password) + Firestore. No server code,
+  no Cloud Functions. All logic lives in `public/firebase-api.js`
+  (pure functions over a small store interface); `public/firebase-adapter.js`
+  implements that interface with the real Firebase Web SDK.
+- Firestore rules (`firestore.rules`): signed-in only; own docs only;
+  team docs writable only by the owner; locations/tracks readable only
+  by the owner or teammates listed in `sharedWith`.
+- Hosting: Firebase Hosting (`firebase.json`, `public/`).
+- Android: Capacitor wrapper (`capacitor/`, app id
+  `com.ciaoitaly.riderteam`) pointing at the Hosting URL. GitHub
+  Actions (`.github/workflows/build-apk.yml`) builds a debug APK on
+  every push to `main` and commits it to `releases/`.
 
-## Files
-
-```
-index.html / app.js / style.css   static frontend (no build step)
-_worker.js                        whole backend: 9 routes, 14 operations
-capacitor/                        Android wrapper (Capacitor 7)
-  capacitor.config.json           server.url = https://rider-team-app.pages.dev
-  www/index.html                  fallback redirect to the live URL
-.github/workflows/build-apk.yml   CI: builds debug APK on every push to main
-scripts/test-worker.mjs           end-to-end test (30 checks, no credentials)
-DEPLOY.md                         exact deploy steps (Cloudflare Pages + KV)
-```
-
-## API (all under /api/*, same origin)
-
-| Route | Operations |
-|---|---|
-| `/api/signup` | signup |
-| `/api/login` | login |
-| `/api/logout` | logout |
-| `/api/session` | getsession |
-| `/api/team` | getteamstate, renameteam, removemember, leaveteam |
-| `/api/join` | requestjoinbyusername, respondtorequest |
-| `/api/location` | updatelocation, getliveteam |
-| `/api/history` | getdayhistory |
-| `/api/notifications` | getnotifications, markread |
-
-## Local test (no account, no network)
+## Layout
 
 ```
-npm test        # node scripts/test-worker.mjs — 30 checks
+public/                  static site (Firebase Hosting)
+  index.html             app shell (Bengali UI)
+  app.js                 UI + map + GPS watch (imports the API below)
+  firebase-api.js        all 14 operations (signup/login/teams/join/
+                         location/history/notifications) — no Firebase imports
+  firebase-adapter.js    store interface implemented with the Firebase SDK
+  firebase-config.js     project config — FILL IN after creating the project
+  style.css
+firestore.rules          security rules
+firebase.json            hosting + firestore + emulator config
+capacitor/               Capacitor Android wrapper
+.github/workflows/       build-apk.yml (debug APK on push to main)
+scripts/
+  test-firebase.mjs      logic test, in-memory mock store (npm test)
+  test-emulator.mjs      same flow vs real emulators (needs Java + a normal machine)
 ```
 
-Local dev server (needs wrangler, no login needed for local mode):
+## Run the tests
 
-```
-npx wrangler pages dev . --port 8788 --kv RIDER_TEAM_KV
+```bash
+npm test    # node scripts/test-firebase.mjs — 34 checks, no credentials needed
 ```
 
 ## Deploy
 
-See [DEPLOY.md](DEPLOY.md). In short: create the KV namespace, create a
-Cloudflare Pages project named `rider-team-app` connected to this repo, bind
-the KV namespace as `RIDER_TEAM_KV`, deploy. The live URL is
-https://rider-team-app.pages.dev. Every push to `main` then triggers the
-GitHub Actions workflow, which builds the debug APK and commits it to
-`releases/RiderTeamApp-debug.apk` — downloadable straight from GitHub:
-https://github.com/miraj75/rider-team-app/raw/main/releases/RiderTeamApp-debug.apk
+See [DEPLOY.md](DEPLOY.md) — create the Firebase project
+(`rider-team-app`, free Spark plan), enable Email/Password Auth and
+Firestore, paste the web config into `public/firebase-config.js`,
+then `firebase deploy`.
