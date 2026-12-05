@@ -2,6 +2,10 @@ node_modules/
 .wrangler/
 .dev.vars
 *.log
+.firebase/
+firebase-debug.log
+firestore-debug.log
+ui-debug.log
 capacitor/android/
 capacitor/node_modules/
 .DS_Store
