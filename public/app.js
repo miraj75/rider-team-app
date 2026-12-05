@@ -349,7 +349,16 @@ function startGeoWatch() {
       renderRiders();
       if (moved) maybeSendLocation();
     },
-    (err) => console.warn('geolocation error', err),
+    (err) => {
+      console.warn('geolocation error', err);
+      if (err && err.code === 1) {
+        toast('লোকেশনের অনুমতি দিন: Settings → Apps → Rider Team → Permissions → Location → Allow করুন, তারপর অ্যাপটি আবার খুলুন।', 8000);
+      } else if (err && err.code === 3) {
+        toast('GPS সিগন্যাল পাওয়া যাচ্ছে না — খোলা জায়গায় গিয়ে আবার চেষ্টা করুন।', 5000);
+      } else if (err && err.code === 2) {
+        toast('অবস্থান পাওয়া যাচ্ছে না — GPS চালু আছে কি না দেখুন।', 5000);
+      }
+    },
     { enableHighAccuracy: true, maximumAge: 10000, timeout: 20000 }
   );
 }

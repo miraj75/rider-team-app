@@ -79,7 +79,7 @@ input, select { width: 100%; padding: .7rem .8rem; border: 1px solid var(--borde
 .modal-close { position: absolute; top: .6rem; right: .8rem; border: none; background: none; font-size: 1.2rem; cursor: pointer; }
 .modal-actions { display: flex; gap: .6rem; flex-wrap: wrap; margin-top: .8rem; }
 .drawer-head { display: flex; justify-content: space-between; align-items: center; }
-.toast { position: fixed; left: 50%; transform: translateX(-50%); bottom: 5.5rem; z-index: 3000; background: #17202a; color: #fff; padding: .8rem 1.1rem; border-radius: 999px; font-size: .95rem; box-shadow: 0 4px 18px rgba(0,0,0,.3); max-width: 92vw; text-align: center; }
+.toast { position: fixed; left: .8rem; right: .8rem; bottom: calc(env(safe-area-inset-bottom, 0px) + 76px); z-index: 3000; background: #17202a; color: #fff; padding: .8rem 1.1rem; border-radius: 12px; font-size: .95rem; box-shadow: 0 4px 18px rgba(0,0,0,.3); text-align: center; }
 
 @media (min-width: 720px) {
   .tab-page { max-width: 720px; margin: 0 auto; }
