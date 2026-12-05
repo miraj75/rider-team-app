@@ -57,6 +57,10 @@ jobs:
       # permission, so the WebView geolocation request fails silently:
       # no system prompt, no fix, no error shown. Inject foreground
       # location permissions (idempotent) so Android asks the user.
+      # The background foreground service also needs background
+      # location, the foreground-service permissions, boot completion
+      # (restart the service after a reboot) and the battery
+      # optimisation exemption prompt — see DEPLOY.md §6.
       - name: Add location permissions to AndroidManifest
         working-directory: capacitor
         run: |
@@ -67,6 +71,11 @@ jobs:
           perms = [
               '<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />',
               '<uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />',
+              '<uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />',
+              '<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />',
+              '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />',
+              '<uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />',
+              '<uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />',
           ]
           for perm in perms:
               if perm not in s:
