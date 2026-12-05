@@ -554,12 +554,12 @@ async function loadTeam() {
     const pending = (data.ownTeam?.requests || []).filter((r) => r.status === 'pending');
     pending.forEach((r) => {
       const li = document.createElement('li');
-      li.innerHTML = '<span><strong>' + escapeHtml(r.name) + '</strong> <span class="muted">@' + escapeHtml(r.from) + '</span></span>';
+      li.innerHTML = '<span><strong>' + escapeHtml(r.name) + '</strong> <span class="muted">@' + escapeHtml(r.fromUsername) + '</span></span>';
       const wrap = document.createElement('span'); wrap.className = 'row-actions';
       const ok = document.createElement('button'); ok.className = 'btn small primary'; ok.type = 'button'; ok.textContent = 'অনুমোদন';
-      ok.onclick = async () => { await api('/api/join', { action: 'respondtorequest', from: r.from, decision: 'approve' }); loadTeam(); refreshLive(); };
+      ok.onclick = async () => { await api('/api/join', { action: 'respondtorequest', from: r.fromUsername, decision: 'approve' }); loadTeam(); refreshLive(); };
       const no = document.createElement('button'); no.className = 'btn small'; no.type = 'button'; no.textContent = 'প্রত্যাখ্যান';
-      no.onclick = async () => { await api('/api/join', { action: 'respondtorequest', from: r.from, decision: 'reject' }); loadTeam(); };
+      no.onclick = async () => { await api('/api/join', { action: 'respondtorequest', from: r.fromUsername, decision: 'reject' }); loadTeam(); };
       wrap.append(ok, no); li.appendChild(wrap);
       reqs.appendChild(li);
     });
