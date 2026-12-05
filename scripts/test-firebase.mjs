@@ -103,6 +103,14 @@ class MockDB {
     if (!col.has(id)) throw new Error('not-found: ' + coll + '/' + id);
     col.set(id, { ...col.get(id), ...JSON.parse(JSON.stringify(partial)) });
   }
+  async union(coll, id, field, value) {
+    const col = this._col(coll);
+    if (!col.has(id)) throw new Error('not-found: ' + coll + '/' + id);
+    const d = col.get(id);
+    const arr = Array.isArray(d[field]) ? [...d[field]] : [];
+    arr.push(JSON.parse(JSON.stringify(value)));
+    col.set(id, { ...d, [field]: arr });
+  }
   async delete(coll, id) { this._col(coll).delete(id); }
   async add(coll, data) {
     const id = 'doc_' + Math.random().toString(36).slice(2, 10);
