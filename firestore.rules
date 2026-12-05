@@ -36,11 +36,16 @@ service cloud.firestore {
       return signedIn() && request.auth.uid == uid;
     }
 
-    // Username claims: anyone signed in may look a username up (needed to
-    // send a join request); only the owning account may create its claim,
-    // and claims are never updated or deleted.
+    // Username claims are public identifiers by design (anyone joins a
+    // team by username, and login resolves username -> uid before the
+    // user is signed in), so reads are open. Only the owning account may
+    // create its claim, and claims are never updated or deleted.
+    // NOTE (fix 2026-12-05): read used to require signedIn(), so the
+    // very first signup/login step — checking the username before any
+    // Auth account exists — failed with "Missing or insufficient
+    // permissions" on the real app.
     match /usernames/{username} {
-      allow read: if signedIn();
+      allow read: if true;
       allow create: if signedIn()
         && request.resource.data.uid == request.auth.uid
         && request.resource.data.username == username;
