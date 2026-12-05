@@ -56,8 +56,10 @@ service cloud.firestore {
     }
 
     // Teams: readable by the owner and by members; writable only by owner.
+    // (resource == null lets a read of a not-yet-created team return
+    // "not found" instead of permission-denied.)
     match /teams/{ownerUid} {
-      allow read: if isMe(ownerUid)
+      allow read: if resource == null || isMe(ownerUid)
         || (signedIn() && request.auth.uid in resource.data.members);
       allow create, update: if isMe(ownerUid);
       allow delete: if false;
@@ -65,19 +67,23 @@ service cloud.firestore {
 
     // Live locations: owner, or a teammate listed in sharedWith.
     match /locations/{uid} {
-      allow read: if isMe(uid)
+      allow read: if resource == null || isMe(uid)
         || (signedIn() && request.auth.uid in resource.data.sharedWith);
       allow create, update: if isMe(uid);
       allow delete: if false;
     }
 
     // Day tracks: same as locations.
+    // NOTE (fix 2026-12-05): create/update used resource.data.uid — but on
+    // create `resource` is null, so every track write was denied. Writes
+    // must check request.resource.data. Reads also need the null guard so
+    // a day with no track yet returns "not found" instead of denied.
     match /tracks/{trackId} {
-      allow read: if signedIn()
+      allow read: if resource == null || (signedIn()
         && (request.auth.uid == resource.data.uid
-          || request.auth.uid in resource.data.sharedWith);
+          || request.auth.uid in resource.data.sharedWith));
       allow create, update: if signedIn()
-        && request.auth.uid == resource.data.uid;
+        && request.auth.uid == request.resource.data.uid;
       allow delete: if false;
     }
 
