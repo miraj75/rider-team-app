@@ -1,0 +1,90 @@
+rules_version = '2';
+
+// Rider Team — Firestore security rules (free Spark plan, no Functions).
+//
+// Data model:
+//   usernames/{username}  unique-name claim { uid, username, name }
+//   users/{uid}           profile { username, name, teams: [ownerUid], outgoing }
+//   teams/{ownerUid}      { ownerUid, ownerUsername, name, members: [uid], requests }
+//   locations/{uid}       latest fix { deliveryOn, sharedWith: [uid] }
+//   tracks/{uid_YYYY-MM-DD}  day track { points, totalKm, sharedWith: [uid] }
+//   notifications/{uid}   { items: [...] }
+//
+// Enforcement model (honest note — see DEPLOY.md):
+// * Every read/write requires a signed-in Firebase Auth user.
+// * A user can only write their own docs; only a team owner can write
+//   their team doc. Username claims can only be created once, by the
+//   account that owns them.
+// * Live locations and day tracks carry a `sharedWith` list (all teammate
+//   uids, recomputed by the writer on every write). A location/track doc
+//   may be read by its owner or by a uid in sharedWith — so a rider's
+//   live position is visible only to teammates, never to strangers.
+// * The client API additionally only ever fetches teammates' docs.
+// * Full server-side enforcement of the join/approve flow (e.g. "members
+//   may only be added after an approved request") needs Cloud Functions,
+//   which need the Blaze plan — that is a future hardening step, not
+//   something the free plan can do. The rules below are the strongest
+//   enforcement possible on the free Spark plan.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+    function isMe(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    // Username claims: anyone signed in may look a username up (needed to
+    // send a join request); only the owning account may create its claim,
+    // and claims are never updated or deleted.
+    match /usernames/{username} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.username == username;
+      allow update, delete: if false;
+    }
+
+    // Profiles: any signed-in user may read a name (needed for team lists);
+    // only the owner may write their own profile.
+    match /users/{uid} {
+      allow read: if signedIn();
+      allow create, update: if isMe(uid);
+      allow delete: if false;
+    }
+
+    // Teams: readable by the owner and by members; writable only by owner.
+    match /teams/{ownerUid} {
+      allow read: if isMe(ownerUid)
+        || (signedIn() && request.auth.uid in resource.data.members);
+      allow create, update: if isMe(ownerUid);
+      allow delete: if false;
+    }
+
+    // Live locations: owner, or a teammate listed in sharedWith.
+    match /locations/{uid} {
+      allow read: if isMe(uid)
+        || (signedIn() && request.auth.uid in resource.data.sharedWith);
+      allow create, update: if isMe(uid);
+      allow delete: if false;
+    }
+
+    // Day tracks: same as locations.
+    match /tracks/{trackId} {
+      allow read: if signedIn()
+        && (request.auth.uid == resource.data.uid
+          || request.auth.uid in resource.data.sharedWith);
+      allow create, update: if signedIn()
+        && request.auth.uid == resource.data.uid;
+      allow delete: if false;
+    }
+
+    // Notifications: only the owner.
+    match /notifications/{uid} {
+      allow read, create, update: if isMe(uid);
+      allow delete: if false;
+    }
+  }
+}
