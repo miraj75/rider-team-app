@@ -1,0 +1,78 @@
+name: Build APK
+
+# Builds a debug APK of the Rider Team Android wrapper on every push to
+# main, and on manual dispatch. No signing, no secrets.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: capacitor/package-lock.json
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: |
+          yes | sdkmanager --licenses
+          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+        env:
+          ANDROID_HOME: ${{ env.ANDROID_HOME }}
+          ANDROID_SDK_ROOT: ${{ env.ANDROID_SDK_ROOT }}
+
+      - name: Install Capacitor dependencies
+        working-directory: capacitor
+        run: npm ci
+
+      - name: Add Android platform and sync
+        working-directory: capacitor
+        run: |
+          if [ ! -d android ]; then npx cap add android; fi
+          npx cap sync android
+
+      - name: Build debug APK
+        working-directory: capacitor/android
+        run: ./gradlew assembleDebug --no-daemon
+        env:
+          ANDROID_HOME: ${{ env.ANDROID_HOME }}
+          ANDROID_SDK_ROOT: ${{ env.ANDROID_SDK_ROOT }}
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: RiderTeamApp-debug-apk
+          path: capacitor/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      # The APK must be downloadable from GitHub itself, so commit it into
+      # releases/ (the [skip ci] tag stops this push re-triggering the build).
+      - name: Publish APK into repo releases folder
+        run: |
+          mkdir -p releases
+          cp capacitor/android/app/build/outputs/apk/debug/app-debug.apk releases/RiderTeamApp-debug.apk
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add releases/RiderTeamApp-debug.apk
+          git diff --cached --quiet || git commit -m "Release debug APK [skip ci]"
+          git push origin HEAD:main
