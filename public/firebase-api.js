@@ -1,0 +1,543 @@
+/**
+ * Rider Team — Firebase API layer (pure logic, no Firebase imports).
+ *
+ * This module implements the same 14 operations as the Cloudflare/Vercel
+ * versions, on top of a small store interface so it can run in two places:
+ *   - Browser: `firebase-adapter.js` implements the store with the real
+ *     Firebase Auth + Firestore SDKs.
+ *   - Node tests: `scripts/test-firebase.mjs` implements the store with
+ *     in-memory Maps (same approach as the Cloudflare MockKV test).
+ *
+ * Auth: Firebase Auth, email/password. The email is synthetic and derived
+ * from the username — the user only ever sees/enters a username + password:
+ *   email = <username>@riderteam.app
+ * Passwords are hashed by Firebase Auth itself (scrypt). No password or
+ * password hash is ever stored in Firestore.
+ *
+ * Firestore data model (one JSON doc per entity, same as before):
+ *   usernames/{username}  { uid, username, name, createdAt }   // unique-name claim
+ *   users/{uid}           { username, name, createdAt, teams: [ownerUid], outgoing: [...] }
+ *   teams/{ownerUid}      { ownerUid, ownerUsername, name, members: [uid], requests: [...] }
+ *   locations/{uid}       { uid, username, lat, lng, accuracy, speed, deliveryOn, updatedAt, sharedWith: [uid] }
+ *   tracks/{uid_YYYY-MM-DD} { uid, username, date, points: [...], totalKm, sharedWith: [uid] }
+ *   notifications/{uid}   { items: [{ id, ts, read, type, from, text }] }
+ *
+ * `sharedWith` is the Firestore-rules enforcement hook: a location/track doc
+ * may be read by its owner or by any uid listed in sharedWith (the writer
+ * recomputes it from their current teams on every write). The client API
+ * additionally only ever fetches teammates' docs.
+ *
+ * Store interface the API needs:
+ *   auth: createAccount(email, password) -> { uid }
+ *         signIn(email, password) -> { uid }
+ *         signOut() -> void
+ *         currentUid() -> uid | null
+ *         onAuthChange(cb) -> unsubscribe
+ *   db:   get(coll, id) -> doc data (with .id) | null
+ *         set(coll, id, data, { merge }) -> void
+ *         update(coll, id, partial) -> void
+ *         delete(coll, id) -> void
+ *         add(coll, data) -> { id }
+ *         query(coll, filters) -> [doc data]   // filters: [{field, op, value}], op '==' | 'array-contains'
+ *         transaction(fn) -> fn(tx)            // tx: { get, set, update } with (coll, id) signatures
+ *
+ * Errors: every method throws Error with a Bengali message; methods that
+ * mirror HTTP endpoints also set err.status (409 duplicate, 401 auth).
+ */
+
+export const SESSION_NOTE = 'Firebase Auth handles the session (persisted in the browser).';
+
+const TRACK_MIN_DIST_M = 10;
+const TRACK_MIN_TIME_MS = 45 * 1000;
+const LIVE_MAX_AGE_MS = 10 * 60 * 1000;
+const ALERT_COOLDOWN_MS = 5 * 60 * 1000;
+const STOP_MIN_MS = 3 * 60 * 1000;
+const STOP_RADIUS_M = 50;
+
+export function haversineKm(lat1, lon1, lat2, lon2) {
+  const R = 6371;
+  const dLat = (lat2 - lat1) * Math.PI / 180;
+  const dLon = (lon2 - lon1) * Math.PI / 180;
+  const a = Math.sin(dLat / 2) ** 2
+    + Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(a));
+}
+
+export function todayStr(date = new Date()) {
+  const y = date.getUTCFullYear();
+  const m = String(date.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(date.getUTCDate()).padStart(2, '0');
+  return y + '-' + m + '-' + d;
+}
+
+export function isValidUsername(u) {
+  return typeof u === 'string' && /^[a-zA-Z0-9_.]{3,20}$/.test(u);
+}
+
+export function emailFor(username) {
+  return username.toLowerCase() + '@riderteam.app';
+}
+
+function err(message, status) {
+  const e = new Error(message);
+  if (status) e.status = status;
+  return e;
+}
+
+function randomId(nBytes = 8) {
+  const b = new Uint8Array(nBytes);
+  crypto.getRandomValues(b);
+  return [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
+}
+
+function publicUser(u) {
+  return { username: u.username, name: u.name, createdAt: u.createdAt };
+}
+
+function computeStops(points) {
+  const stops = [];
+  let i = 0;
+  while (i < points.length) {
+    let j = i;
+    while (j + 1 < points.length
+      && haversineKm(points[i].lat, points[i].lng, points[j + 1].lat, points[j + 1].lng) * 1000 <= STOP_RADIUS_M) {
+      j++;
+    }
+    const dur = points[j].ts - points[i].ts;
+    if (dur >= STOP_MIN_MS && j > i) {
+      stops.push({
+        lat: points[i].lat, lng: points[i].lng,
+        startTs: points[i].ts, endTs: points[j].ts,
+        minutes: Math.round(dur / 60000),
+      });
+    }
+    i = j + 1;
+  }
+  return stops;
+}
+
+export function createRiderApi(store) {
+  const db = store.db;
+  const auth = store.auth;
+
+  async function me() {
+    const uid = auth.currentUid();
+    if (!uid) return null;
+    const u = await db.get('users', uid);
+    if (!u) return null;
+    return { ...u, uid };
+  }
+
+  async function requireMe() {
+    const u = await me();
+    if (!u) throw err('অনুগ্রহ করে আবার লগ ইন করুন।', 401);
+    return u;
+  }
+
+  async function pushNotif(uid, item) {
+    const key = uid;
+    const doc = (await db.get('notifications', key)) || { items: [] };
+    doc.items = doc.items || [];
+    doc.items.unshift({ id: randomId(), ts: Date.now(), read: false, ...item });
+    doc.items = doc.items.slice(0, 100);
+    await db.set('notifications', key, { items: doc.items }, { merge: true });
+    return doc;
+  }
+
+  /** All uids that share a team with me (teammates + me), from my teams list. */
+  async function myTeamUids(user) {
+    const owners = new Set([...(user.teams || []), user.uid]);
+    const out = new Set([user.uid]);
+    for (const ownerUid of owners) {
+      const team = await db.get('teams', ownerUid);
+      if (team) for (const m of team.members || []) out.add(m);
+    }
+    return out;
+  }
+
+  /** Public view of a team: members + pending requests resolved to names. */
+  async function teamView(ownerUid) {
+    const team = await db.get('teams', ownerUid);
+    if (!team) return null;
+    const members = [];
+    for (const uid of team.members || []) {
+      const mu = await db.get('users', uid);
+      if (mu) members.push(publicUser(mu));
+    }
+    const requests = [];
+    for (const r of team.requests || []) {
+      const ru = await db.get('users', r.fromUid);
+      requests.push({ ...r, name: ru ? ru.name : r.fromUsername });
+    }
+    return {
+      owner: team.ownerUsername, ownerUid: team.ownerUid,
+      name: team.name, members, requests, createdAt: team.createdAt,
+    };
+  }
+
+  async function trackTotalKm(uid, date) {
+    const track = await db.get('tracks', uid + '_' + date);
+    return track ? (track.totalKm || 0) : 0;
+  }
+
+  /* ================= auth ================= */
+
+  async function signup({ name, username, password }) {
+    name = (name || '').trim();
+    username = (username || '').trim().toLowerCase();
+    password = password || '';
+    if (!name) throw err('নাম দিন।', 400);
+    if (!isValidUsername(username)) {
+      throw err('ইউজারনেম ৩–২০ অক্ষরের হতে হবে (অক্ষর, সংখ্যা, _ .)।', 400);
+    }
+    if (typeof password !== 'string' || password.length < 6) {
+      throw err('পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।', 400);
+    }
+    const taken = await db.get('usernames', username);
+    if (taken) throw err('এই ইউজারনেমটি ইতিমধ্যে নেওয়া হয়েছে।', 409);
+    let uid;
+    try {
+      ({ uid } = await auth.createAccount(emailFor(username), password));
+    } catch (e) {
+      if (e && e.code === 'auth/email-already-in-use') {
+        throw err('এই ইউজারনেমটি ইতিমধ্যে নেওয়া হয়েছে।', 409);
+      }
+      throw err('সাইন আপ করা যায়নি। আবার চেষ্টা করুন।', 400);
+    }
+    try {
+      await db.transaction(async (tx) => {
+        const existing = await tx.get('usernames', username);
+        if (existing) throw err('এই ইউজারনেমটি ইতিমধ্যে নেওয়া হয়েছে।', 409);
+        const now = Date.now();
+        await tx.set('usernames', username, { uid, username, name, createdAt: now });
+        await tx.set('users', uid, {
+          username, name, createdAt: now, teams: [uid], outgoing: [],
+        });
+        await tx.set('teams', uid, {
+          ownerUid: uid, ownerUsername: username,
+          name: name + ' এর টিম', members: [uid], requests: [], createdAt: now,
+        });
+        await tx.set('notifications', uid, { items: [] });
+      });
+    } catch (e) {
+      if (e && e.status === 409) {
+        try { await auth.deleteAccount(uid); } catch (_cleanup) { /* best effort */ }
+      }
+      throw e;
+    }
+    const user = await db.get('users', uid);
+    return { ok: true, user: publicUser(user) };
+  }
+
+  async function login({ username, password }) {
+    username = (username || '').trim().toLowerCase();
+    const claim = await db.get('usernames', username);
+    if (!claim) throw err('ইউজারনেম বা পাসওয়ার্ড ভুল।', 401);
+    try {
+      await auth.signIn(emailFor(username), password);
+    } catch (e) {
+      throw err('ইউজারনেম বা পাসওয়ার্ড ভুল।', 401);
+    }
+    const user = await db.get('users', claim.uid);
+    return { ok: true, user: publicUser(user) };
+  }
+
+  async function logout() {
+    await auth.signOut();
+    return { ok: true };
+  }
+
+  async function session() {
+    const user = await requireMe();
+    const team = await db.get('teams', user.uid);
+    return {
+      ok: true, user: publicUser(user),
+      team: team ? { owner: team.ownerUsername, name: team.name } : null,
+    };
+  }
+
+  /* ================= teams ================= */
+
+  async function getTeamState() {
+    const user = await requireMe();
+    const ownTeam = await teamView(user.uid);
+    const joined = [];
+    for (const ownerUid of user.teams || [user.uid]) {
+      if (ownerUid === user.uid) continue;
+      const t = await teamView(ownerUid);
+      if (t) joined.push(t);
+    }
+    const pendingCount = (ownTeam?.requests || []).filter((r) => r.status === 'pending').length;
+    return { ok: true, ownTeam, joinedTeams: joined, outgoing: user.outgoing || [], pendingCount };
+  }
+
+  async function renameTeam(name) {
+    const user = await requireMe();
+    name = (name || '').trim();
+    if (!name || name.length > 60) throw err('টিমের নাম দিন (সর্বোচ্চ ৬০ অক্ষর)।', 400);
+    await db.update('teams', user.uid, { name });
+    return { ok: true, team: await teamView(user.uid) };
+  }
+
+  async function removeMember(memberUsername) {
+    const user = await requireMe();
+    const member = (memberUsername || '').trim().toLowerCase();
+    if (member === user.username) throw err('নিজেকে সরানো যাবে না।', 400);
+    const team = await db.get('teams', user.uid);
+    const claim = await db.get('usernames', member);
+    if (!claim || !(team.members || []).includes(claim.uid)) {
+      throw err('এই সদস্য টিমে নেই।', 404);
+    }
+    const members = (team.members || []).filter((m) => m !== claim.uid);
+    const requests = (team.requests || []).map((r) =>
+      r.fromUsername === member && r.status === 'approved' ? { ...r, status: 'rejected' } : r);
+    await db.set('teams', user.uid, { members, requests }, { merge: true });
+    const mu = await db.get('users', claim.uid);
+    if (mu) {
+      await db.set('users', claim.uid, {
+        teams: (mu.teams || []).filter((t) => t !== user.uid),
+      }, { merge: true });
+      await pushNotif(claim.uid, { type: 'removed', text: user.name + ' আপনাকে টিম থেকে সরিয়েছেন।', from: user.username });
+    }
+    return { ok: true, team: await teamView(user.uid) };
+  }
+
+  async function leaveTeam(ownerUsername) {
+    const user = await requireMe();
+    const owner = (ownerUsername || '').trim().toLowerCase();
+    if (owner === user.username) throw err('নিজের টিম ছাড়া যাবে না।', 400);
+    const claim = await db.get('usernames', owner);
+    const team = claim ? await db.get('teams', claim.uid) : null;
+    if (!team || !(team.members || []).includes(user.uid)) {
+      throw err('আপনি এই টিমের সদস্য নন।', 404);
+    }
+    await db.set('teams', claim.uid, {
+      members: (team.members || []).filter((m) => m !== user.uid),
+    }, { merge: true });
+    await db.set('users', user.uid, {
+      teams: (user.teams || []).filter((t) => t !== claim.uid),
+      outgoing: (user.outgoing || []).filter((o) => o.to !== owner),
+    }, { merge: true });
+    await pushNotif(claim.uid, { type: 'left', text: user.name + ' টিম ছেড়েছেন।', from: user.username });
+    return { ok: true };
+  }
+
+  /* ================= join ================= */
+
+  async function requestJoinByUsername(targetUsername) {
+    const user = await requireMe();
+    const target = (targetUsername || '').trim().toLowerCase();
+    if (!target) throw err('ইউজারনেম দিন।', 400);
+    if (target === user.username) throw err('নিজের টিমে যোগ দেওয়ার দরকার নেই — এটাই আপনার টিম।', 400);
+    const claim = await db.get('usernames', target);
+    if (!claim) throw err('এই ইউজারনেমের কোনো রাইডার পাওয়া যায়নি।', 404);
+    const team = await db.get('teams', claim.uid);
+    if (!team) throw err('টিম পাওয়া যায়নি।', 404);
+    if ((team.members || []).includes(user.uid)) {
+      throw err('আপনি ইতিমধ্যে এই টিমের সদস্য।', 400);
+    }
+    if ((team.requests || []).some((r) => r.fromUid === user.uid && r.status === 'pending')) {
+      throw err('অনুরোধ ইতিমধ্যে অপেক্ষমাণ আছে।', 400);
+    }
+    const requests = [...(team.requests || []), {
+      fromUid: user.uid, fromUsername: user.username, status: 'pending', ts: Date.now(),
+    }];
+    await db.set('teams', claim.uid, { requests }, { merge: true });
+    const outgoing = (user.outgoing || []).filter((o) => o.to !== target);
+    outgoing.push({ to: target, toName: claim.name, status: 'pending', ts: Date.now() });
+    await db.set('users', user.uid, { outgoing }, { merge: true });
+    await pushNotif(claim.uid, {
+      type: 'join_request', from: user.username,
+      text: user.name + ' (@' + user.username + ') আপনার টিমে যোগ দিতে চায়।',
+    });
+    return { ok: true, message: 'অনুরোধ পাঠানো হয়েছে। অনুমোদনের অপেক্ষায় আছে।' };
+  }
+
+  async function respondToRequest(fromUsername, approve) {
+    const user = await requireMe();
+    const from = (fromUsername || '').trim().toLowerCase();
+    const team = await db.get('teams', user.uid);
+    const reqItem = (team.requests || []).find((r) => r.fromUsername === from && r.status === 'pending');
+    if (!reqItem) throw err('এই অনুরোধটি অপেক্ষমাণ নেই।', 404);
+    reqItem.status = approve ? 'approved' : 'rejected';
+    reqItem.decidedAt = Date.now();
+    const members = [...(team.members || [])];
+    if (approve && !members.includes(reqItem.fromUid)) members.push(reqItem.fromUid);
+    await db.set('teams', user.uid, { requests: team.requests, members }, { merge: true });
+    const ru = await db.get('users', reqItem.fromUid);
+    if (ru) {
+      const outgoing = (ru.outgoing || []).map((o) =>
+        o.to === user.username ? { ...o, status: approve ? 'approved' : 'rejected' } : o);
+      const teams = [...(ru.teams || [])];
+      if (approve && !teams.includes(user.uid)) teams.push(user.uid);
+      await db.set('users', reqItem.fromUid, { outgoing, teams }, { merge: true });
+      await pushNotif(reqItem.fromUid, {
+        type: approve ? 'join_approved' : 'join_rejected', from: user.username,
+        text: approve
+          ? user.name + ' আপনার টিমে যোগ দেওয়ার অনুরোধ অনুমোদন করেছেন।'
+          : user.name + ' আপনার টিমে যোগ দেওয়ার অনুরোধ প্রত্যাখ্যান করেছেন।',
+      });
+    }
+    return { ok: true, approved: approve };
+  }
+
+  /* ================= location ================= */
+
+  async function updateLocation({ lat, lng, accuracy, speed, deliveryOn, alertRadius }) {
+    const user = await requireMe();
+    lat = Number(lat); lng = Number(lng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+      throw err('অবৈধ অবস্থান।', 400);
+    }
+    deliveryOn = deliveryOn === true;
+    const now = Date.now();
+    const date = todayStr();
+    const sharedWith = [...await myTeamUids(user)];
+    const loc = {
+      uid: user.uid, username: user.username, lat, lng,
+      accuracy: Number(accuracy) || null, speed: Number(speed) || null,
+      deliveryOn, updatedAt: now, sharedWith,
+    };
+    await db.set('locations', user.uid, loc);
+    const trackId = user.uid + '_' + date;
+    let track = await db.get('tracks', trackId);
+    if (!track) track = { uid: user.uid, username: user.username, date, points: [], totalKm: 0, sharedWith };
+    const last = track.points[track.points.length - 1];
+    let appended = false;
+    if (!last) {
+      track.points.push({ lat, lng, ts: now, speed: loc.speed });
+      appended = true;
+    } else {
+      const movedKm = haversineKm(last.lat, last.lng, lat, lng);
+      if (movedKm * 1000 >= TRACK_MIN_DIST_M || now - last.ts >= TRACK_MIN_TIME_MS) {
+        track.totalKm += movedKm;
+        track.points.push({ lat, lng, ts: now, speed: loc.speed });
+        appended = true;
+      }
+    }
+    if (appended) {
+      track.sharedWith = sharedWith;
+      await db.set('tracks', trackId, track);
+    }
+    const nearby = [];
+    if (deliveryOn) {
+      const radiusM = Math.min(1000, Math.max(200, Number(alertRadius) || 500));
+      const teammates = await myTeamUids(user);
+      for (const otherUid of teammates) {
+        if (otherUid === user.uid) continue;
+        const oLoc = await db.get('locations', otherUid);
+        if (!oLoc || !oLoc.deliveryOn || now - oLoc.updatedAt > LIVE_MAX_AGE_MS) continue;
+        const dKm = haversineKm(lat, lng, oLoc.lat, oLoc.lng);
+        if (dKm * 1000 <= radiusM) {
+          const otherUser = await db.get('users', otherUid);
+          nearby.push({ username: oLoc.username, name: otherUser ? otherUser.name : oLoc.username, distanceM: Math.round(dKm * 1000) });
+          for (const [whoUid, whomUid, whomName] of [
+            [user.uid, otherUid, otherUser ? otherUser.name : oLoc.username],
+            [otherUid, user.uid, user.name],
+          ]) {
+            const nDoc = await db.get('notifications', whoUid);
+            const recent = (nDoc?.items || []).some((n) =>
+              n.type === 'nearby' && n.from === (whomUid === user.uid ? user.username : oLoc.username) && now - n.ts < ALERT_COOLDOWN_MS);
+            if (!recent) {
+              await pushNotif(whoUid, {
+                type: 'nearby', from: whomUid === user.uid ? user.username : oLoc.username,
+                text: whomName + ' তোমার কাছে আছে',
+              });
+            }
+          }
+        }
+      }
+    }
+    return { ok: true, appended, todayKm: track.totalKm, nearby };
+  }
+
+  async function getLiveTeam() {
+    const user = await requireMe();
+    const now = Date.now();
+    const date = todayStr();
+    const teammates = await myTeamUids(user);
+    const riders = [];
+    for (const uid of teammates) {
+      const loc = await db.get('locations', uid);
+      if (!loc || !loc.deliveryOn || now - loc.updatedAt > LIVE_MAX_AGE_MS) continue;
+      const uDoc = await db.get('users', uid);
+      riders.push({
+        username: loc.username,
+        name: uDoc ? uDoc.name : loc.username,
+        lat: loc.lat, lng: loc.lng,
+        accuracy: loc.accuracy, speed: loc.speed,
+        updatedAt: loc.updatedAt,
+        isMe: uid === user.uid,
+        todayKm: await trackTotalKm(uid, date),
+      });
+    }
+    riders.sort((a, b) => (a.isMe ? -1 : b.isMe ? 1 : a.name.localeCompare(b.name)));
+    const ownTeam = await db.get('teams', user.uid);
+    const pendingCount = (ownTeam?.requests || []).filter((r) => r.status === 'pending').length;
+    const myLoc = await db.get('locations', user.uid);
+    return { ok: true, riders, pendingCount, me: publicUser(user), myLocation: myLoc || null };
+  }
+
+  /* ================= history ================= */
+
+  async function getHistory(date, whoUsername) {
+    const user = await requireMe();
+    date = (date || todayStr()).slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw err('তারিখ YYYY-MM-DD হতে হবে।', 400);
+    const who = ((whoUsername || user.username) + '').trim().toLowerCase();
+    let whoUid = user.uid;
+    if (who !== user.username) {
+      const claim = await db.get('usernames', who);
+      if (!claim) throw err('এই রাইডারের ইতিহাস দেখার অনুমতি নেই।', 403);
+      whoUid = claim.uid;
+      const shared = await myTeamUids(user);
+      if (!shared.has(whoUid)) throw err('এই রাইডারের ইতিহাস দেখার অনুমতি নেই।', 403);
+    }
+    const track = await db.get('tracks', whoUid + '_' + date);
+    const points = track ? track.points : [];
+    let totalKm = 0;
+    for (let i = 1; i < points.length; i++) {
+      totalKm += haversineKm(points[i - 1].lat, points[i - 1].lng, points[i].lat, points[i].lng);
+    }
+    const stops = computeStops(points);
+    const whoDoc = await db.get('users', whoUid);
+    return {
+      ok: true,
+      username: who,
+      name: whoDoc ? whoDoc.name : who,
+      date,
+      totalKm: Math.round(totalKm * 100) / 100,
+      stopCount: stops.length,
+      stops,
+      points,
+      pointCount: points.length,
+    };
+  }
+
+  /* ================= notifications ================= */
+
+  async function getNotifications() {
+    const user = await requireMe();
+    const doc = (await db.get('notifications', user.uid)) || { items: [] };
+    const unread = doc.items.filter((n) => !n.read).length;
+    return { ok: true, unread, items: doc.items };
+  }
+
+  async function markNotificationsRead() {
+    const user = await requireMe();
+    const doc = (await db.get('notifications', user.uid)) || { items: [] };
+    doc.items = doc.items.map((n) => ({ ...n, read: true }));
+    await db.set('notifications', user.uid, { items: doc.items }, { merge: true });
+    return { ok: true, unread: 0, items: doc.items };
+  }
+
+  return {
+    signup, login, logout, session,
+    getTeamState, renameTeam, removeMember, leaveTeam,
+    requestJoinByUsername, respondToRequest,
+    updateLocation, getLiveTeam, getHistory,
+    getNotifications, markNotificationsRead,
+    onAuthChange: auth.onAuthChange,
+    currentUid: auth.currentUid,
+  };
+}

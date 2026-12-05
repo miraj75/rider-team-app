@@ -1,0 +1,101 @@
+/**
+ * Rider Team — Firebase adapter (browser only).
+ *
+ * Implements the store interface that `firebase-api.js` needs, using the
+ * real Firebase Auth + Firestore Web SDKs loaded from Google's CDN.
+ * No build step, no bundler, no secrets: the config in firebase-config.js
+ * holds public client identifiers only.
+ */
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
+import {
+  getAuth, createUserWithEmailAndPassword, signInWithEmailAndPassword,
+  signOut, onAuthStateChanged, deleteUser, setPersistence,
+  browserLocalPersistence,
+} from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js';
+import {
+  getFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc, addDoc,
+  collection, query, where, getDocs, runTransaction,
+} from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
+import { firebaseConfig } from './firebase-config.js';
+
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+
+// Keep the user signed in on this device (same as the old token session).
+setPersistence(auth, browserLocalPersistence).catch(() => { /* ignore */ });
+
+function ref(coll, id) {
+  return doc(db, coll, id);
+}
+
+function shape(snap) {
+  if (!snap.exists()) return null;
+  return { id: snap.id, ...snap.data() };
+}
+
+export function createFirebaseStore() {
+  return {
+    auth: {
+      async createAccount(email, password) {
+        const cred = await createUserWithEmailAndPassword(auth, email, password);
+        return { uid: cred.user.uid };
+      },
+      async signIn(email, password) {
+        const cred = await signInWithEmailAndPassword(auth, email, password);
+        return { uid: cred.user.uid };
+      },
+      async signOut() {
+        await signOut(auth);
+      },
+      async deleteAccount() {
+        if (auth.currentUser) await deleteUser(auth.currentUser);
+      },
+      currentUid() {
+        return auth.currentUser ? auth.currentUser.uid : null;
+      },
+      onAuthChange(cb) {
+        return onAuthStateChanged(auth, (u) => cb(u ? u.uid : null));
+      },
+    },
+    db: {
+      async get(coll, id) {
+        return shape(await getDoc(ref(coll, id)));
+      },
+      async set(coll, id, data, opts) {
+        await setDoc(ref(coll, id), data, opts || {});
+      },
+      async update(coll, id, partial) {
+        await updateDoc(ref(coll, id), partial);
+      },
+      async delete(coll, id) {
+        await deleteDoc(ref(coll, id));
+      },
+      async add(coll, data) {
+        const r = await addDoc(collection(db, coll), data);
+        return { id: r.id };
+      },
+      async query(coll, filters) {
+        const constraints = (filters || []).map((f) => where(f.field, f.op, f.value));
+        const snap = await getDocs(query(collection(db, coll), ...constraints));
+        return snap.docs.map(shape);
+      },
+      async transaction(fn) {
+        return runTransaction(db, async (tx) => {
+          const t = {
+            async get(coll, id) {
+              return shape(await tx.get(ref(coll, id)));
+            },
+            async set(coll, id, data) {
+              tx.set(ref(coll, id), data);
+            },
+            async update(coll, id, partial) {
+              tx.update(ref(coll, id), partial);
+            },
+          };
+          return fn(t);
+        });
+      },
+    },
+  };
+}
