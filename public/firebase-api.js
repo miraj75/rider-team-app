@@ -134,15 +134,26 @@ export function createRiderApi(store) {
     return u;
   }
 
+  // NOTE (fix 2026-12-05): pushNotif must NOT read the target doc first.
+  // The old version did get() then set() — but Firestore rules only let
+  // the owner read their own notifications doc, so every cross-user
+  // notification (join request, approval, nearby alert) failed with
+  // "Missing or insufficient permissions". arrayUnion appends without
+  // any read; the fallback creates the doc if it does not exist yet.
   async function pushNotif(uid, item) {
-    const key = uid;
-    const doc = (await db.get('notifications', key)) || { items: [] };
-    doc.items = doc.items || [];
-    doc.items.unshift({ id: randomId(), ts: Date.now(), read: false, ...item });
-    doc.items = doc.items.slice(0, 100);
-    await db.set('notifications', key, { items: doc.items }, { merge: true });
-    return doc;
+    const entry = { id: randomId(), ts: Date.now(), read: false, ...item };
+    try {
+      await db.union('notifications', uid, 'items', entry);
+    } catch (e) {
+      await db.set('notifications', uid, { items: [entry] }, { merge: true });
+    }
+    return { items: [entry] };
   }
+
+  // Nearby-alert cooldown, kept in memory (per API instance): checking
+  // the other rider's notifications doc for a recent alert would be
+  // denied by the rules (owner-only reads), so dedup lives here instead.
+  const nearbyAlertAt = new Map(); // key "whomUid>whoUid" -> ts of last alert
 
   /** All uids that share a team with me (teammates + me), from my teams list. */
   async function myTeamUids(user) {
@@ -435,15 +446,14 @@ export function createRiderApi(store) {
             [user.uid, otherUid, otherUser ? otherUser.name : oLoc.username],
             [otherUid, user.uid, user.name],
           ]) {
-            const nDoc = await db.get('notifications', whoUid);
-            const recent = (nDoc?.items || []).some((n) =>
-              n.type === 'nearby' && n.from === (whomUid === user.uid ? user.username : oLoc.username) && now - n.ts < ALERT_COOLDOWN_MS);
-            if (!recent) {
-              await pushNotif(whoUid, {
-                type: 'nearby', from: whomUid === user.uid ? user.username : oLoc.username,
-                text: whomName + ' তোমার কাছে আছে',
-              });
-            }
+            const key = whomUid + '>' + whoUid;
+            const lastAlert = nearbyAlertAt.get(key) || 0;
+            if (now - lastAlert < ALERT_COOLDOWN_MS) continue;
+            nearbyAlertAt.set(key, now);
+            await pushNotif(whoUid, {
+              type: 'nearby', from: whomUid === user.uid ? user.username : oLoc.username,
+              text: whomName + ' তোমার কাছে আছে',
+            });
           }
         }
       }
