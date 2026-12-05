@@ -53,20 +53,43 @@ service cloud.firestore {
     }
 
     // Profiles: any signed-in user may read a name (needed for team lists);
-    // only the owner may write their own profile.
+    // only the owner may write their own profile — except a team owner
+    // approving/removing a member must update that member's `teams` /
+    // `outgoing` lists, which they may do only for those two fields and
+    // only if they own a team (the authoritative membership lives in the
+    // teams doc, which only its owner can write).
     match /users/{uid} {
       allow read: if signedIn();
-      allow create, update: if isMe(uid);
+      allow create, update: if isMe(uid)
+        || (signedIn()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['teams', 'outgoing'])
+          && exists(/databases/$(database)/documents/teams/$(request.auth.uid)));
       allow delete: if false;
     }
 
-    // Teams: readable by the owner and by members; writable only by owner.
-    // (resource == null lets a read of a not-yet-created team return
-    // "not found" instead of permission-denied.)
+    // Teams: any signed-in user may read a team (needed to send a join
+    // request to a team you are not in yet, and to see teams you joined).
+    // Writes: the owner has full write access. Anyone else may only:
+    //  * append ONE pending join request from themselves to `requests`
+    //    (join flow — the requester is not a member yet), or
+    //  * remove ONLY themselves from `members` (leave flow).
+    // NOTE (fix 2026-12-05): join requests failed with "Missing or
+    // insufficient permissions" because a non-member could neither read
+    // the team doc nor write their request into it.
     match /teams/{ownerUid} {
-      allow read: if resource == null || isMe(ownerUid)
-        || (signedIn() && request.auth.uid in resource.data.members);
-      allow create, update: if isMe(ownerUid);
+      allow read: if signedIn();
+      allow create: if isMe(ownerUid);
+      allow update: if isMe(ownerUid)
+        || (signedIn()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['requests'])
+          && request.resource.data.requests.size() == resource.data.requests.size() + 1
+          && request.resource.data.requests[resource.data.requests.size()].fromUid == request.auth.uid
+          && request.resource.data.requests[resource.data.requests.size()].status == 'pending')
+        || (signedIn()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['members'])
+          && request.resource.data.members.size() == resource.data.members.size() - 1
+          && request.auth.uid in resource.data.members
+          && !(request.auth.uid in request.resource.data.members));
       allow delete: if false;
     }
 
@@ -92,9 +115,19 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // Notifications: only the owner.
+    // Notifications: only the owner reads them. The owner writes their
+    // own; any other signed-in user may only change `items` — that is
+    // how join requests, approvals and nearby alerts reach the other
+    // rider (the writer cannot touch anything else in the doc).
+    // NOTE (fix 2026-12-05): join requests also failed here, because
+    // the requester writes the notification into the team owner's doc.
     match /notifications/{uid} {
-      allow read, create, update: if isMe(uid);
+      allow read: if isMe(uid);
+      allow create: if isMe(uid)
+        || (signedIn() && request.resource.data.keys().hasOnly(['items']));
+      allow update: if isMe(uid)
+        || (signedIn()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['items']));
       allow delete: if false;
     }
   }
