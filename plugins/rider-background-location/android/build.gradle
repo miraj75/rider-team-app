@@ -36,4 +36,10 @@ dependencies {
     implementation 'androidx.core:core:1.15.0'
     implementation 'androidx.appcompat:appcompat:1.7.0'
     implementation 'com.google.android.gms:play-services-location:21.3.0'
+    // Live GPS WebSocket (LiveSocket.java). OkHttp is NOT a transitive
+    // dependency of Capacitor 7, play-services-location, or any other
+    // module in this tree (checked 2026-12-06: no okhttp reference in
+    // any build.gradle under capacitor/ or plugins/), so it is declared
+    // explicitly. 4.12.0 is the last 4.x line; do not vendor a jar.
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
 }
