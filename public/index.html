@@ -7,14 +7,24 @@
 <title>Rider Team — রাইডার টিম</title>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 <link rel="stylesheet" href="style.css">
+<link rel="icon" type="image/png" href="logo.png">
 </head>
 <body>
 <div id="app">
 
-  <!-- ===== Auth screen ===== -->
-  <section id="authView" class="view">
+  <!-- ===== Loading (auth is still resolving) ===== -->
+  <section id="loadingView" class="view">
     <div class="auth-card">
-      <div class="logo">🛵</div>
+      <div class="logo"><img src="logo.png" alt="Rider Team" class="auth-logo"></div>
+      <h1>Rider Team</h1>
+      <p class="subtitle">লোড হচ্ছে…</p>
+    </div>
+  </section>
+
+  <!-- ===== Auth screen ===== -->
+  <section id="authView" class="view hidden">
+    <div class="auth-card">
+      <div class="logo"><img src="logo.png" alt="Rider Team" class="auth-logo"></div>
       <h1>Rider Team</h1>
       <p class="subtitle">রাইডার টিম — লাইভ ম্যাপ, টিম ও রুট</p>
       <div class="auth-tabs">
@@ -41,7 +51,7 @@
   <!-- ===== Main app ===== -->
   <section id="mainView" class="view hidden">
     <header class="topbar">
-      <div class="brand">🛵 Rider Team</div>
+      <div class="brand"><img src="logo.png" alt="Rider Team" class="brand-logo"> Rider Team</div>
       <div class="top-actions">
         <button id="bellBtn" class="icon-btn" type="button" aria-label="নোটিফিকেশন">🔔<span id="bellBadge" class="badge hidden">0</span></button>
         <button id="deliveryToggle" class="delivery off" type="button" aria-pressed="false">ডেলিভারি: বন্ধ</button>

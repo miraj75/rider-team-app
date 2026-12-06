@@ -118,6 +118,7 @@ $('authForm').addEventListener('submit', async (e) => {
     if (authMode === 'signup') body.name = $('nameInput').value.trim();
     const data = await api(authMode === 'signup' ? '/api/signup' : '/api/login', body);
     S.user = data.user;
+    cacheProfile(data.user);
     enterApp();
   } catch (err) {
     $('authError').textContent = err.message;
@@ -127,28 +128,91 @@ $('authForm').addEventListener('submit', async (e) => {
   }
 });
 
+/* ---------- session restore ----------
+ * Firebase Auth persists the login in the browser, but the old boot()
+ * showed the login form until API.session() (a network read) succeeded —
+ * one slow/failed read on a cold start left the user staring at the
+ * login screen, looking logged out. Now: show a loading state, enter
+ * immediately from the cached profile when auth resolves, and refresh
+ * the real profile in the background with retries. */
+const PROFILE_KEY = 'riderteam.profile';
+function cacheProfile(user) {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage && user && user.uid) {
+      window.localStorage.setItem(PROFILE_KEY, JSON.stringify({ uid: user.uid, name: user.name, username: user.username }));
+    }
+  } catch (e) { /* private mode etc. — login still works, just no cache */ }
+}
+function readCachedProfile() {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const p = JSON.parse(window.localStorage.getItem(PROFILE_KEY) || 'null');
+      if (p && p.uid) return p;
+    }
+  } catch (e) { /* corrupted cache — fall through to uid-only entry */ }
+  return null;
+}
+function clearCachedProfile() {
+  try { if (typeof window !== 'undefined' && window.localStorage) window.localStorage.removeItem(PROFILE_KEY); } catch (e) {}
+}
+function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+function showView(which) {
+  $('loadingView').classList.toggle('hidden', which !== 'loading');
+  $('authView').classList.toggle('hidden', which !== 'auth');
+  $('mainView').classList.toggle('hidden', which !== 'main');
+}
+
 async function boot() {
   setAuthMode('login');
+  showView('loading');
   if (!CONFIGURED) {
     $('authError').textContent = 'Firebase এখনো সেটআপ হয়নি — firebase-config.js-এ প্রজেক্টের তথ্য বসাতে হবে।';
     $('authError').classList.remove('hidden');
+    showView('auth');
     return;
   }
+  let resolved = false;
+  const timer = setTimeout(() => { if (!resolved && !S.entered) showView('auth'); }, 8000);
   API.onAuthChange(async (uid) => {
-    if (!uid || S.entered) return;
-    try {
-      const data = await API.session();
-      S.user = data.user;
-      enterApp();
-    } catch (e) { /* will log in again via the form */ }
+    if (!uid) {
+      // Signed out (or no session): show the login form.
+      resolved = true;
+      clearTimeout(timer);
+      if (!S.entered) showView('auth');
+      return;
+    }
+    if (S.entered) return;
+    // Enter immediately from the cached profile — never block entry on
+    // the network session read.
+    const cached = readCachedProfile();
+    S.user = (cached && cached.uid === uid) ? cached : { uid, name: 'রাইডার', username: '' };
+    enterApp();
+    resolved = true;
+    clearTimeout(timer);
+    // Refresh the real profile in the background, with retries.
+    for (let i = 0; i < 3; i++) {
+      try {
+        const data = await API.session();
+        S.user = data.user;
+        cacheProfile(data.user);
+        $('profileName').textContent = S.user.name;
+        $('profileUsername').textContent = '@' + S.user.username;
+        $('myUsername').textContent = '@' + S.user.username;
+        fillHistoryRiders();
+        return;
+      } catch (e) { await sleep(1500); }
+    }
+    // Session never came back (offline?) — stay in the app with the
+    // cached profile; live/team loads retry on their own timers.
   });
 }
 
 function enterApp() {
   if (S.entered) return;
   S.entered = true;
-  $('authView').classList.add('hidden');
-  $('mainView').classList.remove('hidden');
+  showView('main');
+  cacheProfile(S.user);
   $('profileName').textContent = S.user.name;
   $('profileUsername').textContent = '@' + S.user.username;
   $('myUsername').textContent = '@' + S.user.username;
@@ -164,6 +228,8 @@ function enterApp() {
   startGeoWatch();
   startEngine();
   restoreBackgroundService();
+  fillHistoryRiders();
+  loadHistory(true); // today's route, right away — no need to tap "দেখুন"
 }
 
 /* If the server says Delivery was ON when the app was last used (or a
@@ -186,6 +252,7 @@ async function restoreBackgroundService() {
 $('logoutBtn').onclick = async () => {
   try { await api('/api/logout', {}); } catch (e) { /* ignore */ }
   await stopBackgroundService();
+  clearCachedProfile();
   clearInterval(S.liveTimer); clearInterval(S.notifTimer); clearInterval(S.engineTimer);
   if (S.navWatch != null) navigator.geolocation.clearWatch(S.navWatch);
   location.reload();
@@ -199,7 +266,7 @@ document.querySelectorAll('.nav-btn').forEach((b) => {
     document.querySelectorAll('.tab-page').forEach((p) => p.classList.remove('active'));
     $('tab-' + b.dataset.tab).classList.add('active');
     if (b.dataset.tab === 'map' && S.map) setTimeout(() => S.map.invalidateSize(), 50);
-    if (b.dataset.tab === 'history' && S.historyMap) setTimeout(() => S.historyMap.invalidateSize(), 50);
+    if (b.dataset.tab === 'history' && S.historyMap) { setTimeout(() => S.historyMap.invalidateSize(), 50); fillHistoryRiders(); loadHistory(true); }
     if (b.dataset.tab === 'team') loadTeam();
   };
 });
@@ -259,10 +326,14 @@ function renderRiders() {
       html: '<div style="background:' + (r.isMe ? '#0b5fff' : '#0a8a3f') + ';color:#fff;border-radius:999px;padding:4px 8px;font-size:12px;font-weight:700;white-space:nowrap;border:2px solid #fff;box-shadow:0 1px 6px rgba(0,0,0,.4)">' + escapeHtml(r.name) + '</div>',
       iconSize: null, iconAnchor: [20, 12],
     });
+    // My own name marker follows my live GPS fix, not the last server
+    // position — the server doc can be minutes stale after I move, which
+    // left the name sitting at the old place while the blue dot moved.
+    const pos = (r.isMe && S.myPos) ? [S.myPos.lat, S.myPos.lng] : [r.lat, r.lng];
     if (S.markers[r.username]) {
-      S.markers[r.username].setLatLng([r.lat, r.lng]).setIcon(icon);
+      S.markers[r.username].setLatLng(pos).setIcon(icon);
     } else {
-      S.markers[r.username] = L.marker([r.lat, r.lng], { icon }).addTo(S.map)
+      S.markers[r.username] = L.marker(pos, { icon }).addTo(S.map)
         .on('click', () => openRiderCard(r));
     }
     // Row
@@ -781,10 +852,13 @@ async function loadNotifs() {
 }
 
 /* ---------- history ---------- */
-$('historyLoadBtn').onclick = async () => {
+let historyLoading = false;
+async function loadHistory(quiet) {
+  if (historyLoading) return;
   const date = $('historyDate').value;
   const username = $('historyRider').value;
   if (!date) return;
+  historyLoading = true;
   try {
     const data = await api('/api/history', { date, username: username || undefined });
     $('historySummary').innerHTML =
@@ -810,11 +884,13 @@ $('historyLoadBtn').onclick = async () => {
       S.historyStart = L.marker(latlngs[0]).addTo(S.historyMap).bindPopup('শুরু: ' + fmtTime(data.points[0].ts));
       S.historyEnd = L.marker(latlngs[latlngs.length - 1]).addTo(S.historyMap).bindPopup('শেষ: ' + fmtTime(data.points[data.points.length - 1].ts));
       S.historyMap.fitBounds(S.historyLine.getBounds().pad(0.2));
-    } else {
+    } else if (!quiet) {
       toast('এই দিনে কোনো রুট পাওয়া যায়নি।');
     }
-  } catch (e) { toast(e.message); }
-};
+  } catch (e) { if (!quiet) toast(e.message); }
+  finally { historyLoading = false; }
+}
+$('historyLoadBtn').onclick = () => loadHistory(false);
 
 async function fillHistoryRiders() {
   // Riders I can view history for: me + teammates.
