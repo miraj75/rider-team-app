@@ -14,5 +14,8 @@
     "@capacitor/cli": "^7.6.11",
     "@capacitor/core": "^7.6.11",
     "rider-background-location": "file:../plugins/rider-background-location"
+  },
+  "devDependencies": {
+    "@capacitor/assets": "^4.0.0"
   }
 }
