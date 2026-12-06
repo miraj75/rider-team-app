@@ -20,7 +20,7 @@
  *
  * Usage: node scripts/test-firebase.mjs
  */
-import { createRiderApi, todayStr } from '../public/firebase-api.js';
+import { createRiderApi, todayStr, compassBn, directionText, formatNearbyAlert, proximityNotifId, createNominatimGeocoder } from '../public/firebase-api.js';
 
 /* ================= mock Auth ================= */
 class MockAuth {
@@ -29,6 +29,7 @@ class MockAuth {
     this.current = null;
     this.listeners = new Set();
     this.nextUid = 1;
+    this.info = new Map(); // uid -> { displayName, email } (Google users)
   }
   async createAccount(email, password) {
     if (this.accounts.has(email)) {
@@ -70,6 +71,11 @@ class MockAuth {
     this.emit();
   }
   currentUid() { return this.current; }
+  currentUserInfo() {
+    if (!this.current) return null;
+    const i = this.info.get(this.current) || {};
+    return { uid: this.current, displayName: i.displayName || null, email: i.email || null };
+  }
   onAuthChange(cb) {
     this.listeners.add(cb);
     return () => this.listeners.delete(cb);
@@ -77,6 +83,13 @@ class MockAuth {
   emit() { for (const cb of this.listeners) cb(this.current); }
   // Test helper: switch the "signed-in" user without a password round-trip.
   signInAs(uid) { this.current = uid; this.emit(); }
+  // Test helper: sign in as a Google user (Auth account exists, but no
+  // Rider Team profile yet) with a display name, like the native plugin.
+  signInGoogleAs(uid, displayName, email) {
+    this.current = uid;
+    this.info.set(uid, { displayName: displayName || null, email: email || null });
+    this.emit();
+  }
 }
 
 /* ================= mock Firestore ================= */
@@ -251,6 +264,121 @@ await asUser(uidA, async () => {
 const notifsB = await db.get('notifications', uidB);
 check('B got a nearby notification', !!notifsB && notifsB.items.some((n) => n.type === 'nearby'), JSON.stringify(notifsB && notifsB.items));
 
+/* ---- 11b. Enriched proximity alerts: road + direction (pure fns) ---- */
+check('compass 0° is উত্তর', compassBn(0) === 'উত্তর', compassBn(0));
+check('compass 45° is উত্তর-পূর্ব', compassBn(45) === 'উত্তর-পূর্ব', compassBn(45));
+check('compass 90° is পূর্ব', compassBn(90) === 'পূর্ব', compassBn(90));
+check('compass 135° is দক্ষিণ-পূর্ব', compassBn(135) === 'দক্ষিণ-পূর্ব', compassBn(135));
+check('compass 180° is দক্ষিণ', compassBn(180) === 'দক্ষিণ', compassBn(180));
+check('compass 225° is দক্ষিণ-পশ্চিম', compassBn(225) === 'দক্ষিণ-পশ্চিম', compassBn(225));
+check('compass 270° is পশ্চিম', compassBn(270) === 'পশ্চিম', compassBn(270));
+check('compass 315° is উত্তর-পশ্চিম', compassBn(315) === 'উত্তর-পশ্চিম', compassBn(315));
+check('compass 359° wraps to উত্তর', compassBn(359) === 'উত্তর', compassBn(359));
+check('compass 22° is উত্তর, 23° is উত্তর-পূর্ব', compassBn(22) === 'উত্তর' && compassBn(23) === 'উত্তর-পূর্ব', compassBn(22) + '/' + compassBn(23));
+check('compass of null is null', compassBn(null) === null && compassBn(undefined) === null, String(compassBn(null)));
+check('directionText stationary (speed 0)', directionText(0, 90) === 'দাঁড়িয়ে আছে', directionText(0, 90));
+check('directionText stationary (no heading)', directionText(5, null) === 'দাঁড়িয়ে আছে', directionText(5, null));
+check('directionText moving east', directionText(5, 90) === 'পূর্ব দিকে যাচ্ছে', directionText(5, 90));
+check('formatNearbyAlert with road + moving north',
+  formatNearbyAlert('Raj', 306, 'Via Casilina', 5, 10) === 'Raj তোমার কাছে আছে (৩০৬ মি) • Via Casilina-তে • উত্তর দিকে যাচ্ছে',
+  formatNearbyAlert('Raj', 306, 'Via Casilina', 5, 10));
+check('formatNearbyAlert stationary with road',
+  formatNearbyAlert('Raj', 306, 'Via Casilina', 0, null) === 'Raj তোমার কাছে আছে (৩০৬ মি) • Via Casilina-তে • দাঁড়িয়ে আছে',
+  formatNearbyAlert('Raj', 306, 'Via Casilina', 0, null));
+check('formatNearbyAlert without road falls back to name + distance',
+  formatNearbyAlert('Raj', 306, null, 5, 180) === 'Raj তোমার কাছে আছে (৩০৬ মি) • দক্ষিণ দিকে যাচ্ছে',
+  formatNearbyAlert('Raj', 306, null, 5, 180));
+check('proximityNotifId is stable + in range',
+  proximityNotifId('uid_1') === proximityNotifId('uid_1')
+  && proximityNotifId('uid_1') >= 3000 && proximityNotifId('uid_1') < 103000,
+  String(proximityNotifId('uid_1')));
+check('proximityNotifId differs per uid', proximityNotifId('uid_1') !== proximityNotifId('uid_2'),
+  proximityNotifId('uid_1') + ' vs ' + proximityNotifId('uid_2'));
+
+/* ---- 11c. Nominatim geocoder (stub fetch — no network) ---- */
+let geoCalls = 0;
+const stubFetch = async () => {
+  geoCalls++;
+  return { ok: true, json: async () => ({ address: { road: 'Via Casilina', suburb: 'Torpignattara' } }) };
+};
+const geo = createNominatimGeocoder(stubFetch);
+const road1 = await geo(41.88, 12.53);
+check('geocoder returns road + suburb', road1 === 'Via Casilina, Torpignattara', road1);
+const road2 = await geo(41.8801, 12.5301); // same ~100 m cell -> cached
+check('geocoder caches by rounded coords (1 call for 2 lookups)', road2 === road1 && geoCalls === 1, 'calls=' + geoCalls);
+const geoFail = createNominatimGeocoder(async () => { throw new Error('network down'); });
+check('geocoder failure returns null, never throws', (await geoFail(41.88, 12.53)) === null);
+const geoBad = createNominatimGeocoder(async () => ({ ok: false, json: async () => ({}) }));
+check('geocoder non-200 returns null', (await geoBad(41.88, 12.53)) === null);
+
+/* ---- 11d. Enriched alert flow (stub geocoder, fresh API instances) ---- */
+const apiGeo = createRiderApi(store, { geocode: async () => 'Via Casilina' });
+// B posts moving north via the SHARED api (so apiGeo's own cooldown
+// stays fresh for A's post below — each API instance cools down
+// separately, exactly like the web engine vs the native service).
+await asUser(uidB, async () => {
+  await api.updateLocation({
+    lat: ROME.lat + 4 * 0.001, lng: ROME.lng + 4 * 0.001,
+    speed: 5, heading: 10, deliveryOn: true, alertRadius: 500,
+  });
+});
+let nearGeo;
+await asUser(uidA, async () => {
+  nearGeo = await apiGeo.updateLocation({
+    lat: ROME.lat + 4 * 0.001, lng: ROME.lng + 4 * 0.001,
+    speed: 3, heading: 90, deliveryOn: true, alertRadius: 500,
+  });
+});
+check('enriched nearby item has road + northbound direction',
+  !!nearGeo && nearGeo.nearby.some((n) => n.username === 'sakib'
+    && n.text && n.text.includes('Via Casilina') && n.text.includes('উত্তর দিকে যাচ্ছে')),
+  JSON.stringify(nearGeo && nearGeo.nearby));
+const notifsB2 = await db.get('notifications', uidB);
+check("B's enriched notif is about A going east on Via Casilina",
+  !!notifsB2 && notifsB2.items.some((n) => n.type === 'nearby'
+    && n.text.includes('Via Casilina') && n.text.includes('পূর্ব দিকে যাচ্ছে')),
+  JSON.stringify(notifsB2 && notifsB2.items.slice(-2)));
+let nearAgain;
+await asUser(uidA, async () => {
+  nearAgain = await apiGeo.updateLocation({
+    lat: ROME.lat + 4 * 0.001, lng: ROME.lng + 4 * 0.001,
+    speed: 3, heading: 90, deliveryOn: true, alertRadius: 500,
+  });
+});
+check('cooldown suppresses the repeat alert text (null, no second sound)',
+  !!nearAgain && nearAgain.nearby.some((n) => n.username === 'sakib' && n.text === null),
+  JSON.stringify(nearAgain && nearAgain.nearby));
+const apiBadGeo = createRiderApi(store, { geocode: async () => { throw new Error('geo down'); } });
+let nearBad;
+await asUser(uidA, async () => {
+  nearBad = await apiBadGeo.updateLocation({
+    lat: ROME.lat + 4 * 0.001, lng: ROME.lng + 4 * 0.001,
+    speed: 3, heading: 90, deliveryOn: true, alertRadius: 500,
+  });
+});
+check('failing geocoder falls back to name + distance, no crash',
+  !!nearBad && nearBad.nearby.some((n) => n.username === 'sakib'
+    && n.text && n.text.includes('তোমার কাছে আছে') && !n.text.includes('Via Casilina')),
+  JSON.stringify(nearBad && nearBad.nearby));
+await asUser(uidB, async () => {
+  await apiGeo.updateLocation({
+    lat: ROME.lat + 4 * 0.001, lng: ROME.lng + 4 * 0.001,
+    speed: 0, heading: null, deliveryOn: true, alertRadius: 500,
+  });
+});
+const apiGeo2 = createRiderApi(store, { geocode: async () => 'Via Casilina' });
+let nearStill;
+await asUser(uidA, async () => {
+  nearStill = await apiGeo2.updateLocation({
+    lat: ROME.lat + 4 * 0.001, lng: ROME.lng + 4 * 0.001,
+    speed: 3, heading: 90, deliveryOn: true, alertRadius: 500,
+  });
+});
+check('stationary teammate shows দাঁড়িয়ে আছে',
+  !!nearStill && nearStill.nearby.some((n) => n.username === 'sakib'
+    && n.text && n.text.includes('দাঁড়িয়ে আছে')),
+  JSON.stringify(nearStill && nearStill.nearby));
+
 /* ---- 12. History of a non-teammate is forbidden ---- */
 const c = await api.signup({ name: 'Third Rider', username: 'third', password: 'third123' });
 const uidC = auth.currentUid();
@@ -280,6 +408,43 @@ check('session dead after logout (401)', !!sessErr && sessErr.status === 401, se
 const storedA = await db.get('users', uidA);
 check('stored user doc has no password field', !!storedA && !('password' in storedA) && !('passwordHash' in storedA) && !JSON.stringify(storedA).includes('miraj123'), JSON.stringify(storedA));
 check('Auth stores only the account (password held by Auth, not in Firestore)', auth.accounts.get('miraj@riderteam.app').password === 'miraj123');
+
+/* ---- 16. Google sign-in + one-time username ---- */
+auth.signInGoogleAs('google_uid_1', 'Rahim Uddin', 'rahim@gmail.com');
+const hasBefore = await api.hasProfile();
+check('Google user without profile: hasProfile false', hasBefore.hasProfile === false, JSON.stringify(hasBefore));
+const prefill = await api.getGooglePrefill();
+check('Google prefill carries the display name', prefill.displayName === 'Rahim Uddin', JSON.stringify(prefill));
+const chkFree = await api.checkUsername('rahim28');
+check('checkUsername: free name is available', chkFree.available === true, JSON.stringify(chkFree));
+const chkShort = await api.checkUsername('ab');
+check('checkUsername: too short is not available (format)', chkShort.available === false && chkShort.reason === 'format', JSON.stringify(chkShort));
+const chkSpace = await api.checkUsername('bad name');
+check('checkUsername: space is not available (format)', chkSpace.available === false && chkSpace.reason === 'format', JSON.stringify(chkSpace));
+const gProfile = await api.completeGoogleProfile({ name: 'Rahim Uddin', username: 'rahim28' });
+check('Google username setup creates the profile', gProfile.ok === true && gProfile.user.username === 'rahim28', JSON.stringify(gProfile));
+const hasAfter = await api.hasProfile();
+check('Google user with profile: hasProfile true', hasAfter.hasProfile === true, JSON.stringify(hasAfter));
+const claimG = await db.get('usernames', 'rahim28');
+check('Google username claim doc exists', !!claimG && claimG.uid === 'google_uid_1', JSON.stringify(claimG));
+const teamG = await db.get('teams', 'google_uid_1');
+check('Google user gets their own team', !!teamG && teamG.members.includes('google_uid_1'), JSON.stringify(teamG));
+const chkTaken = await api.checkUsername('rahim28');
+check('checkUsername: taken name is not available', chkTaken.available === false && chkTaken.reason === 'taken', JSON.stringify(chkTaken));
+let secondErr = null;
+try { await api.completeGoogleProfile({ name: 'Rahim Uddin', username: 'rahim29' }); } catch (e) { secondErr = e; }
+check('second username setup is rejected (409)', !!secondErr && secondErr.status === 409, secondErr && secondErr.message);
+auth.signInGoogleAs('google_uid_2', 'Karim', 'karim@gmail.com');
+let badErr = null;
+try { await api.completeGoogleProfile({ name: 'Karim', username: 'ab' }); } catch (e) { badErr = e; }
+check('Google setup rejects a too-short username (400)', !!badErr && badErr.status === 400, badErr && badErr.message);
+let takenErr = null;
+try { await api.completeGoogleProfile({ name: 'Karim', username: 'rahim28' }); } catch (e) { takenErr = e; }
+check('Google setup rejects a taken username (409)', !!takenErr && takenErr.status === 409, takenErr && takenErr.message);
+
+/* ---- 17. Password login still works after the Google work ---- */
+const relogin = await api.login({ username: 'miraj', password: 'miraj123' });
+check('password login still works (miraj)', relogin.ok === true && relogin.user.username === 'miraj', JSON.stringify(relogin));
 
 console.log(results.join('\n'));
 console.log(`\n${passed} passed, ${failed} failed`);
