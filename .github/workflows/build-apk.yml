@@ -84,6 +84,16 @@ jobs:
           print('location permissions present:', all(x in s for x in perms))
           PY
 
+      # Generate the launcher icon from assets/icon.png (the app logo).
+      # Runs after the Android platform exists, before the Gradle build
+      # reads the mipmap resources. @capacitor/assets 4.x has no
+      # --icon-only flag: --android keeps it to Android only, and the
+      # splash screen is generated from the same logo. Background colour
+      # matches the logo's dark navy so the adaptive-icon edges blend.
+      - name: Generate app icons
+        working-directory: capacitor
+        run: npx @capacitor/assets generate --android --iconBackgroundColor '#01204f' --splashBackgroundColor '#01204f'
+
       - name: Build debug APK
         working-directory: capacitor/android
         run: ./gradlew assembleDebug --no-daemon
