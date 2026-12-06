@@ -1,0 +1,1 @@
+{"description":"Cloudflare Worker + Durable Object for Rider Team live GPS broadcast","devDependencies":{"wrangler":"^4.171.0"},"name":"rider-team-live","private":true,"scripts":{"deploy":"wrangler deploy","deploy:dry-run":"wrangler deploy --dry-run","dev":"wrangler dev","tail":"wrangler tail","test":"node ../scripts/test-workers.mjs"},"type":"module","version":"1.0.0"}

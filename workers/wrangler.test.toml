@@ -1,0 +1,14 @@
+# TEST-ONLY wrangler config for local Miniflare smoke tests.
+# NEVER deploy with this file: it uses test-entry.mjs, which bypasses
+# Firebase auth. Production deploys use wrangler.toml (src/index.js).
+name = "rider-team-live-test"
+main = "./test-entry.mjs"
+compatibility_date = "2026-12-01"
+
+[[durable_objects.bindings]]
+name = "TEAM_ROOM"
+class_name = "TeamRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["TeamRoom"]

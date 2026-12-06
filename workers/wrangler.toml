@@ -1,0 +1,21 @@
+name = "rider-team-live"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+# Public, non-secret config. The service-account JSON is a SECRET
+# (wrangler secret put CF_SERVICE_ACCOUNT_JSON) and never goes here.
+[vars]
+FIREBASE_PROJECT_ID = "rider-team-app"
+
+[[durable_objects.bindings]]
+name = "TEAM_ROOM"
+class_name = "TeamRoom"
+
+# SQLite backend: the only Durable Object backend the Free plan can
+# use, and all this room stores is one small snapshot row per team.
+# (Classic DOs would use `new_classes` instead; SQLite is the
+# forward-compatible choice and the cost limits in workers/README.md
+# are quoted for it.)
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["TeamRoom"]
