@@ -9,6 +9,8 @@
 import { CONFIGURED, firebaseConfig } from './firebase-config.js';
 import { createFirebaseStore } from './firebase-adapter.js';
 import { createRiderApi, createNominatimGeocoder, formatNearbyAlert, proximityNotifId } from './firebase-api.js';
+import { chooseRouteGeometry, createStyleGuard, ensureRouteLayersOn, setRouteDataOn } from './route-page.js';
+import { BG_ENSURE_INTERVAL_MS, backgroundStatusText, shouldEnsureBackground } from './bg-health.js';
 
 const API = createRiderApi(createFirebaseStore(), { geocode: createNominatimGeocoder() });
 'use strict';
@@ -26,8 +28,8 @@ const S = {
   markers: {},          // username -> MapLibre Marker
   navCoords: null,      // live nav route as [[lat, lng], ...] (re-applied after a style change)
   histCoords: null,     // today's route as [[lat, lng], ...] (re-applied after a style change)
-  baseState: null,      // live map style state { current: 'custom' | 'bright' }
-  histBaseState: null,  // history map style state
+  baseState: null,      // live map style guard (createStyleGuard: current style + loaded styles)
+  histBaseState: null,  // history map style guard
   nav: null,            // { target, targetName, route, distKm, etaMin }
   navWatch: null,
   engine: { mode: 'বন্ধ — ট্র্যাকিং অফ', intervalMs: 0, nextInSec: 0, batteryPerHour: 0 },
@@ -37,6 +39,9 @@ const S = {
   lastAlertKey: '',
   _bgPlugin: null,      // native RiderBackgroundLocation plugin (Android only)
   _bgPending: false,    // background start is waiting on a Settings choice
+  _bgEverStarted: false, // a background start succeeded at least once (permissions were granted)
+  _bgLastEnsure: 0,     // ts of the last quiet background-service ensure attempt
+  _bgLive: null,         // last known live state of the native service (null = unknown)
   map: null,
   historyMap: null,
   teamState: null,
@@ -172,6 +177,7 @@ async function api(path, body, method) {
     } else if (path === '/api/join') {
       if (a === 'requestjoinbyusername') data = await API.requestJoinByUsername(body.username);
       else if (a === 'respondtorequest') data = await API.respondToRequest(body.from, body.decision === 'approve');
+      else if (a === 'canceljoinrequest') data = await API.cancelJoinRequest(body.owner);
       else throw new Error('অজানা action।');
     } else if (path === '/api/location') {
       if (a === 'getliveteam') data = await API.getLiveTeam();
@@ -504,6 +510,7 @@ function enterApp() {
   startGeoWatch();
   startEngine();
   restoreBackgroundService();
+  refreshBgStatus();
   fillHistoryRiders();
   loadHistory(true); // today's route, right away — no need to tap "দেখুন"
 }
@@ -520,7 +527,9 @@ async function restoreBackgroundService() {
       S.deliveryOn = true;
       setDeliveryUI(true);
       startEngine();
-      startBackgroundService();
+      // Quiet: app launch must never pop permission/Settings screens —
+      // the manual Delivery-ON flow owns those prompts.
+      startBackgroundService({ quiet: true });
     }
   } catch (e) { /* stay foreground-only */ }
 }
@@ -559,6 +568,7 @@ document.querySelectorAll('.nav-btn').forEach((b) => {
       loadHistory(true);
     }
     if (b.dataset.tab === 'team') loadTeam();
+    if (b.dataset.tab === 'profile') refreshBgStatus();
   };
 });
 
@@ -603,7 +613,6 @@ function circlePolygon(lat, lng, radiusM, points) {
   }
   return { type: 'Polygon', coordinates: [coords] };
 }
-const EMPTY_LINE = { type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: [] } };
 const EMPTY_POINTS = { type: 'FeatureCollection', features: [] };
 const EMPTY_FEATURES = { type: 'FeatureCollection', features: [] };
 
@@ -655,20 +664,10 @@ function hideGpsBanner() { const b = $('gpsBanner'); if (b) b.classList.add('hid
  * prefix 'nav' = live navigation route, 'history' = today's route.
  * White casing under the light-blue underlay keeps the line readable
  * on any background; the core is wide enough to see at a glance. */
-function ensureRouteLayers(map, prefix) {
-  if (!map.getSource(prefix + '-route')) {
-    map.addSource(prefix + '-route', { type: 'geojson', data: EMPTY_LINE });
-    map.addLayer({ id: prefix + '-route-casing', type: 'line', source: prefix + '-route',
-      layout: { 'line-cap': 'round', 'line-join': 'round' },
-      paint: { 'line-color': '#ffffff', 'line-width': 13, 'line-opacity': 0.95 } });
-    map.addLayer({ id: prefix + '-route-underlay', type: 'line', source: prefix + '-route',
-      layout: { 'line-cap': 'round', 'line-join': 'round' },
-      paint: { 'line-color': '#7fb3ff', 'line-width': 10, 'line-opacity': 0.9 } });
-    map.addLayer({ id: prefix + '-route-core', type: 'line', source: prefix + '-route',
-      layout: { 'line-cap': 'round', 'line-join': 'round' },
-      paint: { 'line-color': '#1a73e8', 'line-width': 6 } });
-  }
-}
+/* Route line overlays (source + white casing / light-blue underlay /
+ * #1A73E8 core) — implemented in route-page.js so the logic is
+ * unit-testable in Node; this keeps the single implementation. */
+function ensureRouteLayers(map, prefix) { ensureRouteLayersOn(map, prefix); }
 /* Set a route's data. Self-healing: if the style is loaded but the
  * route source was dropped (style reload racing this call), recreate
  * the layers first instead of silently dropping the route — a dropped
@@ -678,18 +677,12 @@ function ensureRouteLayers(map, prefix) {
  * style.load handler re-applies them. */
 function setRouteData(map, prefix, latlngs) {
   if (!map || !map.isStyleLoaded()) return;
-  if (!map.getSource(prefix + '-route')) ensureRouteLayers(map, prefix);
-  if (!map.getSource(prefix + '-route')) return;
-  map.getSource(prefix + '-route').setData({
-    type: 'Feature', properties: {},
-    geometry: { type: 'LineString', coordinates: (latlngs || []).map(([lat, lng]) => [lng, lat]) },
-  });
+  setRouteDataOn(map, prefix, latlngs);
 }
 function clearRouteData(map, prefix) { setRouteData(map, prefix, []); }
 function setNavRoute(latlngs) { S.navCoords = latlngs; setRouteData(S.map, 'nav', latlngs); }
 function clearNavRoute() { S.navCoords = null; clearRouteData(S.map, 'nav'); }
 function setHistoryRoute(latlngs) { S.histCoords = latlngs; setRouteData(S.historyMap, 'history', latlngs); }
-function clearHistoryRoute() { S.histCoords = null; clearRouteData(S.historyMap, 'history'); }
 function routeBounds(latlngs) {
   let minLat = 90, maxLat = -90, minLng = 180, maxLng = -180;
   for (const [lat, lng] of latlngs) {
@@ -821,25 +814,34 @@ function updateHeadingMarker(bp) {
 }
 
 /* If a style has not loaded after 12 s (e.g. the style file failed to
- * fetch), switch to the other style once instead of a blank map. */
-function armStyleWatchdog(map, state) {
-  clearTimeout(state._wd);
-  const wanted = state.current;
-  state._wd = setTimeout(() => {
-    if (!map || map.isStyleLoaded() || state.current !== wanted || state.failedOver) return;
-    state.failedOver = true;
+ * fetch), switch to the other style once instead of a blank map.
+ * Guarded (see route-page.js createStyleGuard): the flip may happen
+ * ONLY while the wanted style has never loaded successfully and only
+ * once per map, ever. Once the custom style has loaded, the map stays
+ * on it — a slow first load can no longer flip the map to the old
+ * bright style minutes later, while the user is zooming around. */
+function armStyleWatchdog(map, guard) {
+  clearTimeout(guard.timer);
+  guard.timer = null;
+  if (!guard.mayWatchdogFlip(false)) return; // a style already loaded, or already flipped once — never arm
+  const wanted = guard.current;
+  guard.timer = setTimeout(() => {
+    guard.timer = null;
+    if (!map || map.isStyleLoaded() || guard.current !== wanted) return;
+    if (!guard.mayWatchdogFlip(map.isStyleLoaded())) return;
+    guard.flipped = true;
     const other = wanted === 'custom' ? 'bright' : 'custom';
-    state.current = other;
+    guard.current = other;
     map.setStyle(other === 'custom' ? MAP_STYLE_CUSTOM : MAP_STYLE_BRIGHT);
     toast('ম্যাপের ধরন বদলে দেওয়া হয়েছে।');
   }, 12000);
 }
-function toggleMapStyle(state, map) {
-  if (!state || !map) return;
-  const next = state.current === 'custom' ? 'bright' : 'custom';
-  state.current = next;
+function toggleMapStyle(guard, map) {
+  if (!guard || !map) return;
+  const next = guard.current === 'custom' ? 'bright' : 'custom';
+  guard.current = next;
   map.setStyle(next === 'custom' ? MAP_STYLE_CUSTOM : MAP_STYLE_BRIGHT);
-  armStyleWatchdog(map, state);
+  armStyleWatchdog(map, guard); // no-op if the target style already loaded once
 }
 
 /* ---------- map ---------- */
@@ -874,13 +876,13 @@ function initMap() {
   const bp = bestPos();
   const center = bp ? [bp.lat, bp.lng] : [0, 0];
   const zoom = bp ? 15 : 2;
-  S.map = createMap('map', center, zoom, () => ensureLiveOverlays(S.map));
+  S.baseState = createStyleGuard();
+  S.map = createMap('map', center, zoom, () => { S.baseState.markLoaded(); ensureLiveOverlays(S.map); });
   if (!S.map) return;
   // Belt and braces: the 'load' event fires once the style AND the
   // first tiles are in — re-assert the overlays and the dot there too,
   // in case a style.load fired before the map object was ready.
   S.map.on('load', () => { ensureLiveOverlays(S.map); refreshMyDot(S.map); });
-  S.baseState = { current: 'custom' };
   armStyleWatchdog(S.map, S.baseState);
   S.follow = true;
   $('centerBtn').classList.add('following');
@@ -897,13 +899,13 @@ function initHistoryMap() {
   const bp = bestPos();
   const center = bp ? [bp.lat, bp.lng] : [0, 0];
   const zoom = bp ? 12 : 2;
-  S.historyMap = createMap('historyMap', center, zoom, () => ensureHistoryOverlays(S.historyMap));
+  S.histBaseState = createStyleGuard();
+  S.historyMap = createMap('historyMap', center, zoom, () => { S.histBaseState.markLoaded(); ensureHistoryOverlays(S.historyMap); });
   if (!S.historyMap) return;
   // Belt and braces (same as the live map): re-assert the route layers
   // on 'load' too, not only on 'style.load' — the route line must never
   // depend on a single event firing.
   S.historyMap.on('load', () => ensureHistoryOverlays(S.historyMap));
-  S.histBaseState = { current: 'custom' };
   armStyleWatchdog(S.historyMap, S.histBaseState);
 }
 
@@ -1117,30 +1119,39 @@ async function bgCall(method, arg) {
   try { return await p[method](arg === undefined ? {} : arg); } catch (e) { console.warn('bg plugin ' + method + ' failed', e); return null; }
 }
 
-/** Start background sharing. Returns true only if the native service is running. */
-async function startBackgroundService() {
+/** Start background sharing. Returns true only if the native service is running.
+ * opts.quiet: the self-heal path (foreground return / periodic check) —
+ * no toasts, no Settings screens. A quiet start only succeeds when the
+ * permissions were already granted once (a previous start succeeded);
+ * the manual Delivery-ON flow owns all permission prompts. */
+async function startBackgroundService(opts) {
+  const quiet = !!(opts && opts.quiet);
   const plugin = bgPlugin();
   if (!plugin) return false; // web/desktop: foreground only, as before
   try {
-    // 1. Fine location first — shows the system dialog.
+    // 1. Fine location first — resolves immediately when already granted.
     const fine = await bgCall('requestFineLocation');
     if (!fine || fine.granted === false) {
-      toast('ব্যাকগ্রাউন্ড লোকেশন চালু হয়নি — লোকেশনের অনুমতি দিন।', 6000);
+      if (!quiet) toast('ব্যাকগ্রাউন্ড লোকেশন চালু হয়নি — লোকেশনের অনুমতি দিন।', 6000);
       return false;
     }
     // 2. Background location. Android 11+ shows NO dialog for this —
-    // the user must pick "Allow all the time" in Settings, so we open
-    // the app's Settings page and retry when they come back.
+    // the user must pick "Allow all the time" in Settings, so (manual
+    // flow only) we open the app's Settings page and retry when they
+    // come back. A quiet retry never opens Settings.
     const bg = await bgCall('requestBackgroundLocation');
     if (!bg || bg.granted === false) {
       S._bgPending = true;
-      toast('ব্যাকগ্রাউন্ডে লোকেশন শেয়ার করতে Settings → Location → "সবসময় অনুমতি দিন" (Allow all the time) বেছে নিন।', 9000);
-      await bgCall('openAppSettings');
+      if (!quiet) {
+        toast('ব্যাকগ্রাউন্ডে লোকেশন শেয়ার করতে Settings → Location → "সবসময় অনুমতি দিন" (Allow all the time) বেছে নিন।', 9000);
+        await bgCall('openAppSettings');
+      }
       return false;
     }
     S._bgPending = false;
     // 3. Battery optimisation off, otherwise Android may kill the service.
-    await bgCall('openBatteryOptimizationSettings');
+    // Manual flow only — a quiet restart must never pop a Settings screen.
+    if (!quiet) await bgCall('openBatteryOptimizationSettings');
     // 4. Tokens + start. The service refreshes the ID token itself.
     const tokens = (typeof API.getAuthTokens === 'function') ? await API.getAuthTokens() : null;
     if (!tokens) return false;
@@ -1150,7 +1161,10 @@ async function startBackgroundService() {
       apiKey: firebaseConfig.apiKey, alertRadius: S.radiusM,
     });
     if (res && res.started) {
-      toast('ব্যাকগ্রাউন্ড লোকেশন চালু — অ্যাপ বন্ধ থাকলেও টিম আপনাকে দেখতে পাবে।', 5000);
+      S._bgEverStarted = true;
+      S._bgLive = true;
+      if (!quiet) toast('ব্যাকগ্রাউন্ড লোকেশন চালু — অ্যাপ বন্ধ থাকলেও টিম আপনাকে দেখতে পাবে।', 5000);
+      refreshBgStatus();
       return true;
     }
     return false;
@@ -1160,15 +1174,62 @@ async function startBackgroundService() {
   }
 }
 
+/** Refresh the Profile-tab background status line from the native
+ * service's live state (isRunning reports the service object alive
+ * right now; on older APKs it also counted a merely-persisted start).
+ * Never throws — the status line is diagnostic, not critical path. */
+async function refreshBgStatus() {
+  const el = $('bgStatus');
+  if (!el) return;
+  try {
+    const st = await bgCall('isRunning');
+    if (st && typeof st.running === 'boolean') S._bgLive = st.running;
+  } catch (e) { /* keep the last known state */ }
+  el.textContent = backgroundStatusText({
+    hasPlugin: !!bgPlugin(), deliveryOn: S.deliveryOn,
+    liveRunning: S._bgLive, everStarted: S._bgEverStarted,
+  });
+}
+
+/** Quiet self-heal: if Delivery is ON and a background start succeeded
+ * at least once, re-check the service (throttled) and restart it —
+ * without toasts or Settings screens — when it is dead (killed by the
+ * OS, or never restarted after a reboot). The live state is refreshed
+ * from the native side on every check, because a service alive at
+ * start can die later. Called on foreground return and from the 1 s
+ * engine tick (the throttle inside shouldEnsureBackground keeps it
+ * cheap). */
+async function ensureBackgroundServiceQuiet() {
+  if (!shouldEnsureBackground({
+    deliveryOn: S.deliveryOn, hasPlugin: !!bgPlugin(),
+    everStarted: S._bgEverStarted,
+    lastEnsureAt: S._bgLastEnsure, now: Date.now(),
+  })) return;
+  S._bgLastEnsure = Date.now();
+  try {
+    const st = await bgCall('isRunning');
+    if (st && typeof st.running === 'boolean') S._bgLive = st.running;
+  } catch (e) { /* keep the last known state */ }
+  refreshBgStatus();
+  if (S._bgLive) return; // alive — nothing to do
+  await startBackgroundService({ quiet: true });
+}
+
 async function stopBackgroundService() {
   await bgCall('stop');
   S._bgPending = false;
+  S._bgLive = false;
+  refreshBgStatus();
 }
 
 // If the user granted "Allow all the time" in Settings and came back,
-// retry the background start while Delivery is still ON.
+// retry the background start while Delivery is still ON. Otherwise,
+// quietly re-check the service (it may have been killed while the app
+// was hidden) and restart it if it is dead.
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && S.deliveryOn && S._bgPending) startBackgroundService();
+  if (document.hidden || !S.deliveryOn) return;
+  if (S._bgPending) startBackgroundService();
+  else ensureBackgroundServiceQuiet();
 });
 
 /* ---------- delivery toggle + geolocation + battery saver ---------- */
@@ -1328,6 +1389,8 @@ function startEngine() {
     } else {
       $('engineCountdown').textContent = 'পরের আপডেট: —';
     }
+    // Quiet background self-heal (throttled inside to once per 5 min).
+    ensureBackgroundServiceQuiet();
   };
   tick();
   S.engineTimer = setInterval(tick, 1000);
@@ -1497,7 +1560,24 @@ async function loadTeam() {
     (data.outgoing || []).forEach((o) => {
       const li = document.createElement('li');
       const statusBn = o.status === 'pending' ? 'অপেক্ষমাণ' : o.status === 'approved' ? 'অনুমোদিত' : 'প্রত্যাখ্যাত';
-      li.innerHTML = '<span><strong>' + escapeHtml(o.toName || o.to) + '</strong> <span class="muted">@' + escapeHtml(o.to) + '</span></span><span>' + statusBn + '</span>';
+      const when = o.ts ? ' <span class="muted">' + escapeHtml(fmtDate(o.ts) + ' ' + fmtTime(o.ts)) + '</span>' : '';
+      li.innerHTML = '<span><strong>' + escapeHtml(o.toName || o.to) + '</strong> <span class="muted">@' + escapeHtml(o.to) + '</span>' + when + '</span>';
+      const wrap = document.createElement('span'); wrap.className = 'row-actions';
+      const st = document.createElement('span'); st.textContent = statusBn; wrap.appendChild(st);
+      // A pending outgoing request can be withdrawn by the sender.
+      if (o.status === 'pending') {
+        const cancel = document.createElement('button');
+        cancel.className = 'btn small danger'; cancel.type = 'button'; cancel.textContent = 'বাতিল করুন';
+        cancel.onclick = async () => {
+          try {
+            await api('/api/join', { action: 'canceljoinrequest', owner: o.to });
+            toast('অনুরোধ বাতিল করা হয়েছে।');
+            loadTeam();
+          } catch (e) { toast(e.message || 'বাতিল করা যায়নি।'); }
+        };
+        wrap.appendChild(cancel);
+      }
+      li.appendChild(wrap);
       out.appendChild(li);
     });
     if (!out.children.length) out.innerHTML = '<li class="muted">আপনি কোনো অনুরোধ পাঠাননি।</li>';
@@ -1566,12 +1646,25 @@ async function loadNotifs() {
 
 /* ---------- history ---------- */
 let historyLoading = false;
+let historyLoadSeq = 0; // a newer load wins over a stale OSRM snap
 let historyArrows = []; // MapLibre Markers holding the direction triangles
 
 /* Snap raw GPS fixes to the roads actually travelled (OSRM match).
  * Returns [lat, lng] pairs along the road, or null to fall back to the
  * raw polyline. Chunked at ≤100 points per request, chunks overlapped
- * by one point so the segments join seamlessly. */
+ * by one point so the segments join seamlessly.
+ * Two guards, because the public match endpoint is unreliable for
+ * this app's sparse 60-second fixes (verified live 2026-12-06: even a
+ * 12-point on-road trace along one straight road returns TooBig) and
+ * an unchecked match can come back as a shortcut: (1) radiuses=50 m
+ * per point, so a fix is only snapped to a road within GPS-error
+ * range instead of anywhere on the map; (2) the matched geometry is
+ * accepted only if chooseRouteGeometry() proves it follows the
+ * recorded points — a shorter / collapsed / deviating match is
+ * discarded and the raw winding path is drawn instead. Multiple
+ * matchings (gaps=split) are concatenated in trace order, then
+ * guarded as one geometry. Never an OSRM directions route between
+ * start and end — the line always comes from the recorded fixes. */
 async function snapToRoads(points) {
   if (!points || points.length < 2) return null;
   try {
@@ -1579,6 +1672,7 @@ async function snapToRoads(points) {
     for (let i = 0; i < points.length; i += 99) {
       const chunk = points.slice(i, Math.min(points.length, i + 100));
       const coords = chunk.map((p) => p.lng + ',' + p.lat).join(';');
+      const radiuses = chunk.map(() => '50').join(';');
       // A hung OSRM request must not block later history loads forever
       // (the historyLoading flag would stay stuck and the route would
       // never re-draw): 15 s per chunk, then fall back to raw points.
@@ -1586,17 +1680,27 @@ async function snapToRoads(points) {
       const to = setTimeout(() => ctrl.abort(), 15000);
       let res;
       try {
-        res = await fetch('https://router.project-osrm.org/match/v1/driving/' + coords + '?overview=full&geometries=geojson', { signal: ctrl.signal });
+        res = await fetch('https://router.project-osrm.org/match/v1/driving/' + coords + '?overview=full&geometries=geojson&radiuses=' + radiuses, { signal: ctrl.signal });
       } finally { clearTimeout(to); }
       if (!res.ok) return null;
       const data = await res.json();
-      const g = data.matchings && data.matchings[0] && data.matchings[0].geometry;
-      if (!g || !g.coordinates || g.coordinates.length < 2) return null;
-      const pts = g.coordinates.map(([lng, lat]) => [lat, lng]);
-      if (all.length) pts.shift(); // drop the shared overlap point
-      all.push(...pts);
+      const matchings = data.matchings || [];
+      if (!matchings.length) return null;
+      for (const m of matchings) {
+        const g = m.geometry;
+        if (!g || !g.coordinates || g.coordinates.length < 2) return null;
+        const pts = g.coordinates.map(([lng, lat]) => [lat, lng]);
+        if (all.length) pts.shift(); // drop the shared overlap point
+        all.push(...pts);
+      }
     }
-    return all.length >= 2 ? all : null;
+    if (all.length < 2) return null;
+    const picked = chooseRouteGeometry(points.map((p) => [p.lat, p.lng]), all);
+    if (picked.source !== 'matched') {
+      console.warn('OSRM match deviates from recorded path, raw polyline fallback');
+      return null;
+    }
+    return picked.geometry;
   } catch (e) {
     console.warn('OSRM match failed, raw polyline fallback', e);
     return null;
@@ -1626,6 +1730,23 @@ function addDirectionArrows(map, latlngs) {
       .setLngLat([lng1, lat1]).addTo(map));
   }
   return markers;
+}
+
+/* (Re)draw today's route: line + direction arrows + start/end pins.
+ * Clears the previous drawing first. The coords are saved in
+ * S.histCoords by setHistoryRoute, so a style reload re-applies them
+ * via ensureHistoryOverlays on style.load. */
+function drawHistoryRoute(latlngs, points) {
+  if (historyArrows.length) { historyArrows.forEach((m) => m.remove()); historyArrows = []; }
+  if (S.historyStart) { S.historyStart.remove(); S.historyStart = null; }
+  if (S.historyEnd) { S.historyEnd.remove(); S.historyEnd = null; }
+  ensureHistoryOverlays(S.historyMap);
+  setHistoryRoute(latlngs);
+  historyArrows = addDirectionArrows(S.historyMap, latlngs);
+  S.historyStart = new window.maplibregl.Marker().setLngLat([latlngs[0][1], latlngs[0][0]])
+    .setPopup(new window.maplibregl.Popup().setText('শুরু: ' + fmtTime(points[0].ts))).addTo(S.historyMap);
+  S.historyEnd = new window.maplibregl.Marker().setLngLat([latlngs[latlngs.length - 1][1], latlngs[latlngs.length - 1][0]])
+    .setPopup(new window.maplibregl.Popup().setText('শেষ: ' + fmtTime(points[points.length - 1].ts))).addTo(S.historyMap);
 }
 
 async function loadHistory(quiet) {
@@ -1661,29 +1782,30 @@ async function loadHistory(quiet) {
       stops.appendChild(li);
     });
     if (!stops.children.length) stops.innerHTML = '<li class="muted">এই দিনে ৩ মিনিটের বেশি কোনো থামা নেই।</li>';
-    // Draw the day's route — snapped to the roads actually travelled
-    // so the line bends along the streets instead of cutting corners.
-    // Re-assert the route layers FIRST: the history overlays used to be
-    // created only on style.load, so a setRouteData that ran while the
-    // style/source was not ready silently dropped the route — the stats
-    // and pins rendered, but the line never appeared.
-    clearHistoryRoute();
-    if (historyArrows.length) { historyArrows.forEach((m) => m.remove()); historyArrows = []; }
-    if (S.historyStart) { S.historyStart.remove(); S.historyStart = null; }
-    if (S.historyEnd) { S.historyEnd.remove(); S.historyEnd = null; }
+    // Draw the day's route from the recorded GPS fixes FIRST — the
+    // raw polyline IS the winding path actually ridden, so the line is
+    // on the map immediately (zooming right after opening the tab
+    // never finds an empty map again). OSRM snapping then runs in the
+    // background and only upgrades the line if the snapped geometry
+    // provably follows the recorded points; a failed or deviating
+    // match leaves the raw line in place. The old code cleared the
+    // line and waited on the network first, so the map sat empty for
+    // seconds — and a style reload in that window dropped the line
+    // until the next tab switch.
     if (data.points && data.points.length) {
-      const snapped = await snapToRoads(data.points);
-      const latlngs = snapped || data.points.map((p) => [p.lat, p.lng]);
-      ensureHistoryOverlays(S.historyMap);
-      setHistoryRoute(latlngs);
-      historyArrows = addDirectionArrows(S.historyMap, latlngs);
-      S.historyStart = new window.maplibregl.Marker().setLngLat([latlngs[0][1], latlngs[0][0]])
-        .setPopup(new window.maplibregl.Popup().setText('শুরু: ' + fmtTime(data.points[0].ts))).addTo(S.historyMap);
-      S.historyEnd = new window.maplibregl.Marker().setLngLat([latlngs[latlngs.length - 1][1], latlngs[latlngs.length - 1][0]])
-        .setPopup(new window.maplibregl.Popup().setText('শেষ: ' + fmtTime(data.points[data.points.length - 1].ts))).addTo(S.historyMap);
+      const myLoad = ++historyLoadSeq;
+      const rawLatLngs = data.points.map((p) => [p.lat, p.lng]);
+      drawHistoryRoute(rawLatLngs, data.points);
       // Fit only when the tab is visible — fitting on the hidden
       // (0-size) container computes a garbage camera.
       fitHistoryToRoute();
+      const snapped = await snapToRoads(data.points);
+      // A newer load (tab re-opened, another day picked) wins — a stale
+      // snap must never overwrite it.
+      if (snapped && myLoad === historyLoadSeq) {
+        drawHistoryRoute(snapped, data.points);
+        fitHistoryToRoute();
+      }
     } else if (!quiet) {
       toast('এই দিনে কোনো রুট পাওয়া যায়নি।');
     }
