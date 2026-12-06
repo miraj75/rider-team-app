@@ -30,6 +30,7 @@ import fs from 'fs';
 import {
   BG_ENSURE_INTERVAL_MS,
   backgroundStatusText,
+  formatBridgeDiag,
   shouldEnsureBackground,
 } from '../public/bg-health.js';
 
@@ -103,30 +104,75 @@ check('headers: index.html must revalidate (no-cache)',
   !!htmlRule && headerVal(htmlRule).includes('no-cache'), headerVal(htmlRule));
 
 /* --- 4. Native service density (RiderLocationService.java) --- */
+/* Re-baselined 2026-12-06 for the Cloudflare DO migration: live GPS is now
+   1 Hz over the WebSocket (was 20 s in the v5 APK). */
 const svc = fs.readFileSync(
   new URL('../plugins/rider-background-location/android/src/main/java/com/ciaoitaly/riderteam/bg/RiderLocationService.java', import.meta.url), 'utf8');
-check('native: interval is 20 s (dense enough for winding streets)',
-  svc.includes('PRIORITY_HIGH_ACCURACY, 20_000'));
-check('native: old 60 s interval is gone',
-  !svc.includes('PRIORITY_HIGH_ACCURACY, 60_000'));
-check('native: fastest interval is 10 s',
-  svc.includes('setMinUpdateIntervalMillis(10_000)'));
-check('native: old 30 s fastest is gone',
-  !svc.includes('setMinUpdateIntervalMillis(30_000)'));
-check('native: min displacement is 15 m',
-  svc.includes('setMinUpdateDistanceMeters(15f)'));
-check('native: old 25 m displacement is gone',
-  !svc.includes('setMinUpdateDistanceMeters(25f)'));
+check('native: interval is 1 s (1 Hz live GPS for the DO room)',
+  svc.includes('LOCATION_INTERVAL_MS = 1_000')
+  && svc.includes('Priority.PRIORITY_HIGH_ACCURACY, LOCATION_INTERVAL_MS'));
+check('native: old 20 s interval is gone',
+  !svc.includes('20_000'));
+check('native: fastest interval is 1 s',
+  svc.includes('LOCATION_FASTEST_MS = 1_000')
+  && svc.includes('setMinUpdateIntervalMillis(LOCATION_FASTEST_MS)'));
+check('native: old 10 s fastest is gone',
+  !svc.includes('LOCATION_FASTEST_MS = 10_000'));
+/* NOTE: the literal 10_000 still appears once, as the heartbeat
+   interval (HEARTBEAT_INTERVAL_MS) added by FEATURE 2 — the check
+   above is scoped to the location constant so it does not trip on it. */
+check('native: min displacement is 5 m',
+  svc.includes('LOCATION_MIN_DISTANCE_M = 5f')
+  && svc.includes('setMinUpdateDistanceMeters(LOCATION_MIN_DISTANCE_M)'));
+check('native: old 15 m displacement is gone',
+  !svc.includes('15f'));
 
 /* --- 5. isRunning() reports the live service (plugin) --- */
+/* Re-baselined 2026-12-06 for FEATURE 2 (separate :bg process): Java
+   statics do NOT cross processes, so the old sRunning read always saw
+   false from the main-process plugin once the service moved to :bg.
+   Liveness is now a SharedPreferences heartbeat the service writes
+   every 10 s, read with a 30 s staleness threshold (isServiceAlive). */
 const plugin = fs.readFileSync(
   new URL('../plugins/rider-background-location/android/src/main/java/com/ciaoitaly/riderteam/bg/RiderBackgroundLocationPlugin.java', import.meta.url), 'utf8');
-check('native: isRunning returns the live service state',
-  plugin.includes('ret.put("running", RiderLocationService.sRunning);'));
+check('native: isRunning returns the heartbeat-proven live state',
+  plugin.includes('ret.put("running", isServiceAlive());'));
+check('native: isRunning no longer reads the static sRunning flag',
+  !plugin.includes('RiderLocationService.sRunning'));
 check('native: isRunning no longer ORs in the persisted flag',
   !plugin.includes('sRunning || persisted'));
 check('native: isRunning still reports persisted separately',
   plugin.includes('ret.put("persisted", persisted);'));
+check('native: isServiceAlive requires the persisted start flag',
+  plugin.includes('prefs().getBoolean(KEY_RUNNING, false)'));
+check('native: isServiceAlive applies the heartbeat staleness threshold',
+  plugin.includes('RiderLocationService.HEARTBEAT_STALE_MS'));
+
+/* --- 6. Bridge diagnostic line (formatBridgeDiag) --- */
+/* 2026-12-06, v7.1 phone evidence: Profile showed "প্ল্যাটফর্ম: নেটিভ
+   অ্যাপ (APK)" AND "ব্যাকগ্রাউন্ড: এই ডিভাইসে নেই (ওয়েব)" in the same
+   refresh — the probe must name the exact failing step, in Bengali,
+   short enough for a screenshot. */
+check('diag: no Capacitor reads as web',
+  formatBridgeDiag({}) === 'ব্রিজ: নেই (ওয়েব)');
+check('diag: Capacitor without registerPlugin is named',
+  formatBridgeDiag({ capPresent: true }) === 'ব্রিজ: আছে, registerPlugin নেই');
+check('diag: a register throw is shown with its message',
+  formatBridgeDiag({ capPresent: true, registerFn: true, registerError: 'boom' }).startsWith('ব্রিজ: রেজিস্টার হয়নি — boom'));
+check('diag: missing native header is named',
+  formatBridgeDiag({ capPresent: true, registerFn: true, registered: true, headerFound: false }) === 'ব্রিজ: প্লাগইন হেডার নেই (নেটিভে নেই)');
+check('diag: live service reads running',
+  formatBridgeDiag({ capPresent: true, registerFn: true, registered: true, headerFound: true, isRunning: true }) === 'ব্রিজ: ঠিক আছে • প্লাগইন: আছে • সার্ভিস: চালু');
+check('diag: dead service reads stopped',
+  formatBridgeDiag({ capPresent: true, registerFn: true, registered: true, headerFound: true, isRunning: false }) === 'ব্রিজ: ঠিক আছে • প্লাগইন: আছে • সার্ভিস: বন্ধ');
+check('diag: an isRunning throw is shown with its message',
+  formatBridgeDiag({ capPresent: true, registerFn: true, registered: true, headerFound: true, isRunningError: 'UNIMPLEMENTED' }).startsWith('ব্রিজ: ঠিক আছে • isRunning: UNIMPLEMENTED'));
+check('diag: registered without a readable header still reads registered',
+  formatBridgeDiag({ capPresent: true, registerFn: true, registered: true }) === 'ব্রিজ: ঠিক আছে • প্লাগইন: রেজিস্টার হয়েছে');
+check('diag: app.js wires the probe into refreshBgStatus',
+  fs.readFileSync(new URL('../public/app.js', import.meta.url), 'utf8').includes("dg.textContent = formatBridgeDiag({ ...(S._bridgeDiag || {}), isRunning, isRunningError });"));
+check('diag: the Profile battery card has the bridgeDiag line',
+  fs.readFileSync(new URL('../public/index.html', import.meta.url), 'utf8').includes('id="bridgeDiag"'));
 
 console.log(results.join('\n'));
 console.log(`\n${passed} passed, ${failed} failed`);
