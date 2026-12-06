@@ -62,3 +62,36 @@ export function backgroundStatusText({ hasPlugin, deliveryOn, liveRunning, everS
   if (!everStarted) return 'ব্যাকগ্রাউন্ড: এখনো চালু হয়নি — অনুমতি দিন';
   return 'ব্যাকগ্রাউন্ড: বন্ধ — অ্যাপ বন্ধ থাকলে রুট রেকর্ড হবে না';
 }
+
+/**
+ * One-line Capacitor-bridge diagnostic for the Profile tab (2026-12-06,
+ * v7.1 phone evidence). The Profile showed "প্ল্যাটফর্ম: নেটিভ অ্যাপ
+ * (APK)" (window.Capacitor exists, isNativePlatform() true) AND
+ * "ব্যাকগ্রাউন্ড: এই ডিভাইসে নেই (ওয়েব)" (bgPlugin() null) in the SAME
+ * refresh — on paper Cap.registerPlugin() never returns null (it returns
+ * the existing proxy on double-register), so the only way to find out
+ * which step fails on the phone is to record each step and show it.
+ * Input d (all optional, all safe to be missing):
+ * - capPresent: window.Capacitor exists at all.
+ * - registerFn: typeof Cap.registerPlugin === 'function'.
+ * - registered: registerPlugin() returned a proxy.
+ * - registerError: the message registerPlugin() threw (if it threw).
+ * - headerFound: Cap.PluginHeaders (the native-injected plugin list)
+ *   contains 'RiderBackgroundLocation' (true), does not (false), or
+ *   could not be read (undefined).
+ * - isRunning: the service's live state from the plugin (true/false),
+ *   or null when the call never returned one.
+ * - isRunningError: the message the isRunning call threw (if it threw).
+ * The line is short on purpose: it must be readable in a screenshot.
+ */
+export function formatBridgeDiag(d) {
+  d = d || {};
+  if (!d.capPresent) return 'ব্রিজ: নেই (ওয়েব)';
+  if (!d.registerFn) return 'ব্রিজ: আছে, registerPlugin নেই';
+  if (d.registerError) return 'ব্রিজ: রেজিস্টার হয়নি — ' + String(d.registerError).slice(0, 50);
+  if (d.headerFound === false) return 'ব্রিজ: প্লাগইন হেডার নেই (নেটিভে নেই)';
+  if (d.isRunningError) return 'ব্রিজ: ঠিক আছে • isRunning: ' + String(d.isRunningError).slice(0, 50);
+  if (d.isRunning === true) return 'ব্রিজ: ঠিক আছে • প্লাগইন: আছে • সার্ভিস: চালু';
+  if (d.isRunning === false) return 'ব্রিজ: ঠিক আছে • প্লাগইন: আছে • সার্ভিস: বন্ধ';
+  return 'ব্রিজ: ঠিক আছে • প্লাগইন: রেজিস্টার হয়েছে';
+}

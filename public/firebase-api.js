@@ -16,7 +16,10 @@
  *
  * Firestore data model (one JSON doc per entity, same as before):
  *   usernames/{username}  { uid, username, name, createdAt }   // unique-name claim
- *   users/{uid}           { username, name, createdAt, teams: [ownerUid], outgoing: [...] }
+ *   users/{uid}           { username, name, createdAt, teams: [ownerUid], outgoing: [...], approved: bool }
+ *                         // approved: false = new account waiting for the admin;
+ *                         // a MISSING approved field means approved (pre-feature accounts)
+ *   signupRequests/{uid}  { uid, username, displayName, createdAt, status: 'pending'|'approved'|'rejected' }
  *   teams/{ownerUid}      { ownerUid, ownerUsername, name, members: [uid], requests: [...] }
  *   locations/{uid}       { uid, username, lat, lng, accuracy, speed, deliveryOn, updatedAt, sharedWith: [uid] }
  *   tracks/{uid_YYYY-MM-DD} { uid, username, date, points: [...], totalKm, sharedWith: [uid] }
@@ -53,6 +56,11 @@ const LIVE_MAX_AGE_MS = 10 * 60 * 1000;
 const ALERT_COOLDOWN_MS = 5 * 60 * 1000;
 const STOP_MIN_MS = 3 * 60 * 1000;
 const STOP_RADIUS_M = 50;
+
+// Admin (Miraj Uddin @miraj28) — the only account that may approve or
+// reject new signups. New accounts start unapproved (approved: false)
+// and wait on the waiting screen until the admin approves them.
+export const ADMIN_UID = '9tQOtcl9TuZ4Job5jiz9V7ZR6tu1';
 
 export function haversineKm(lat1, lon1, lat2, lon2) {
   const R = 6371;
@@ -299,13 +307,24 @@ export function createRiderApi(store, opts = {}) {
   // notifications), used by password signup AND by the one-time Google
   // username setup. The transaction makes the username claim atomic:
   // two users racing for the same name cannot both win.
+  //
+  // SIGNUP APPROVAL: a new profile starts UNAPPROVED (approved: false)
+  // with a pending signupRequests doc, and the admin is notified (after
+  // the transaction — see notifyAdminOfSignup). Until the admin
+  // approves, the app shows the waiting screen and never enters the
+  // main app (see getApprovalStatus). A MISSING `approved` field means
+  // approved — that grandfathers the accounts created before this
+  // feature (miraj28, zahir28, raj28).
   async function createProfileDocs(tx, uid, username, name) {
     const existing = await tx.get('usernames', username);
     if (existing) throw err('এই ইউজারনেমটি ইতিমধ্যে নেওয়া হয়েছে।', 409);
     const now = Date.now();
     await tx.set('usernames', username, { uid, username, name, createdAt: now });
     await tx.set('users', uid, {
-      username, name, createdAt: now, teams: [uid], outgoing: [],
+      username, name, createdAt: now, teams: [uid], outgoing: [], approved: false,
+    });
+    await tx.set('signupRequests', uid, {
+      uid, username, displayName: name, createdAt: now, status: 'pending',
     });
     await tx.set('teams', uid, {
       ownerUid: uid, ownerUsername: username,
@@ -313,6 +332,17 @@ export function createRiderApi(store, opts = {}) {
     });
     await tx.set('notifications', uid, { items: [] });
     return now;
+  }
+
+  // Tell the admin a new account is waiting for approval. Best-effort:
+  // a failed notification must never fail the signup itself.
+  async function notifyAdminOfSignup(username, name) {
+    try {
+      await pushNotif(ADMIN_UID, {
+        type: 'signup_request', from: username,
+        text: name + ' (@' + username + ') নতুন অ্যাকাউন্টের অনুমোদন চায়।',
+      });
+    } catch (e) { /* signup already succeeded — never fail it on the notif */ }
   }
 
   async function signup({ name, username, password }) {
@@ -345,6 +375,7 @@ export function createRiderApi(store, opts = {}) {
       }
       throw e;
     }
+    await notifyAdminOfSignup(username, name);
     const user = await db.get('users', uid);
     return { ok: true, user: publicUser(user) };
   }
@@ -424,6 +455,7 @@ export function createRiderApi(store, opts = {}) {
     const taken = await db.get('usernames', username);
     if (taken) throw err('এই ইউজারনেমটি ইতিমধ্যে নেওয়া হয়েছে।', 409);
     await db.transaction((tx) => createProfileDocs(tx, uid, username, name));
+    await notifyAdminOfSignup(username, name);
     const user = await db.get('users', uid);
     return { ok: true, user: publicUser(user) };
   }
@@ -442,6 +474,103 @@ export function createRiderApi(store, opts = {}) {
   async function handleGoogleRedirect() {
     if (typeof auth.handleGoogleRedirect === 'function') await auth.handleGoogleRedirect();
     return { ok: true };
+  }
+
+  /* ================= signup approval (admin) =================
+   * New accounts start with approved: false + a pending signupRequests
+   * doc. Until the admin approves, the app shows the waiting screen
+   * (app.js gates on getApprovalStatus) and never enters the main app.
+   * A missing `approved` field means approved — accounts created before
+   * this feature (miraj28, zahir28, raj28) keep working unchanged. */
+
+  // The entry gate: approved, still pending, or rejected — plus the
+  // username, so the waiting screen can show what was requested.
+  async function getApprovalStatus() {
+    const uid = auth.currentUid();
+    if (!uid) throw err('অনুগ্রহ করে আবার লগ ইন করুন।', 401);
+    const u = await db.get('users', uid);
+    if (!u) return { ok: true, hasProfile: false, approved: false, signupStatus: null, username: null, name: null };
+    const approved = u.approved !== false; // missing field = grandfathered approved
+    let signupStatus = null;
+    if (!approved) {
+      const req = await db.get('signupRequests', uid);
+      signupStatus = req ? req.status : 'pending';
+    }
+    return { ok: true, hasProfile: true, approved, signupStatus, username: u.username, name: u.name };
+  }
+
+  function requireAdmin() {
+    const uid = auth.currentUid();
+    if (!uid) throw err('অনুগ্রহ করে আবার লগ ইন করুন।', 401);
+    if (uid !== ADMIN_UID) throw err('শুধু অ্যাডমিন এই কাজটি করতে পারবেন।', 403);
+    return uid;
+  }
+
+  async function listPendingSignups() {
+    requireAdmin();
+    const reqs = await db.query('signupRequests', [{ field: 'status', op: '==', value: 'pending' }]);
+    reqs.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+    return {
+      ok: true,
+      requests: reqs.map((r) => ({
+        uid: r.uid, username: r.username, displayName: r.displayName,
+        createdAt: r.createdAt, status: r.status,
+      })),
+    };
+  }
+
+  async function approveSignup(targetUid) {
+    requireAdmin();
+    const req = await db.get('signupRequests', targetUid);
+    if (!req || req.status !== 'pending') throw err('এই অনুরোধটি অপেক্ষমাণ নেই।', 404);
+    await db.update('users', targetUid, { approved: true });
+    await db.update('signupRequests', targetUid, { status: 'approved', decidedAt: Date.now() });
+    await pushNotif(targetUid, {
+      type: 'signup_approved', from: 'miraj28',
+      text: 'অ্যাডমিন আপনার অ্যাকাউন্ট অনুমোদন করেছেন। এখন অ্যাপটি ব্যবহার করতে পারবেন।',
+    });
+    return { ok: true, approved: true };
+  }
+
+  async function rejectSignup(targetUid) {
+    requireAdmin();
+    const req = await db.get('signupRequests', targetUid);
+    if (!req || req.status !== 'pending') throw err('এই অনুরোধটি অপেক্ষমাণ নেই।', 404);
+    await db.update('signupRequests', targetUid, { status: 'rejected', decidedAt: Date.now() });
+    await pushNotif(targetUid, {
+      type: 'signup_rejected', from: 'miraj28',
+      text: 'অ্যাডমিন আপনার সাইন আপের অনুরোধ প্রত্যাখ্যান করেছেন।',
+    });
+    // The account stays as it is — unapproved and unusable — and is
+    // NOT deleted: only the account owner may delete their own Auth
+    // account, and the client cannot delete another user's.
+    return { ok: true, approved: false };
+  }
+
+  /* Cancel my own pending signup: delete my profile docs + the pending
+   * request, then delete my own Auth account (best effort — Firebase
+   * may refuse an old session with auth/requires-recent-login, in
+   * which case the docs are gone and the account stays until the admin
+   * removes it from the Firebase console) and sign out. Only a
+   * still-pending account can cancel; an approved account logs out
+   * instead. Returns accountDeleted so the UI can say plainly what
+   * happened. */
+  async function cancelSignupRequest() {
+    const user = await requireMe();
+    if (user.approved !== false) throw err('আপনার অ্যাকাউন্ট ইতিমধ্যে অনুমোদিত।', 400);
+    const req = await db.get('signupRequests', user.uid);
+    if (!req || req.status !== 'pending') throw err('বাতিল করার মতো কোনো অপেক্ষমাণ অনুরোধ নেই।', 404);
+    await db.delete('signupRequests', user.uid);
+    await db.delete('usernames', user.username);
+    await db.delete('users', user.uid);
+    await db.delete('teams', user.uid);
+    await db.delete('notifications', user.uid);
+    let accountDeleted = false;
+    if (typeof auth.deleteAccount === 'function') {
+      try { await auth.deleteAccount(); accountDeleted = true; } catch (e) { /* stale session — docs are gone, sign out below */ }
+    }
+    try { await auth.signOut(); } catch (e) { /* already signed out by the delete */ }
+    return { ok: true, accountDeleted };
   }
 
   /* ================= teams ================= */
@@ -822,6 +951,7 @@ export function createRiderApi(store, opts = {}) {
     signup, login, logout, session,
     hasProfile, getGooglePrefill, checkUsername, completeGoogleProfile,
     signInWithGoogleCredential, signInWithGoogleRedirect, handleGoogleRedirect,
+    getApprovalStatus, listPendingSignups, approveSignup, rejectSignup, cancelSignupRequest,
     getTeamState, renameTeam, removeMember, leaveTeam,
     requestJoinByUsername, respondToRequest, cancelJoinRequest,
     updateLocation, appendTrackPoints, getLiveTeam, getHistory,

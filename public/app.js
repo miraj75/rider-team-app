@@ -8,9 +8,9 @@
  */
 import { CONFIGURED, firebaseConfig } from './firebase-config.js';
 import { createFirebaseStore } from './firebase-adapter.js';
-import { createRiderApi, createNominatimGeocoder, formatNearbyAlert, proximityNotifId } from './firebase-api.js';
+import { createRiderApi, createNominatimGeocoder, formatNearbyAlert, proximityNotifId, ADMIN_UID } from './firebase-api.js';
 import { chooseRouteGeometry, createStyleGuard, ensureRouteLayersOn, setRouteDataOn } from './route-page.js';
-import { BG_ENSURE_INTERVAL_MS, backgroundStatusText, shouldEnsureBackground } from './bg-health.js';
+import { BG_ENSURE_INTERVAL_MS, backgroundStatusText, formatBridgeDiag, shouldEnsureBackground } from './bg-health.js';
 import { LIVE_WS_URL } from './live-config.js';
 import { MarkerGlider, chooseLivePath, connect as connectLiveSocket } from './live-socket.js';
 import { createTrackBatcher } from './track-batch.js';
@@ -41,6 +41,7 @@ const S = {
   notifTimer: null,
   lastAlertKey: '',
   _bgPlugin: null,      // native RiderBackgroundLocation plugin (Android only)
+  _bridgeDiag: null,    // last bridge probe state (see probeBridgeDiag) — pure data for formatBridgeDiag
   _bgPending: false,    // background start is waiting on a Settings choice
   _bgEverStarted: false, // a background start succeeded at least once (permissions were granted)
   _bgLastEnsure: 0,     // ts of the last quiet background-service ensure attempt
@@ -164,7 +165,14 @@ async function api(path, body, method) {
   const a = body && body.action;
   try {
     let data;
-    if (path === '/api/signup') data = await API.signup(body);
+    if (path === '/api/signup') {
+      if (a === 'approvalstatus') data = await API.getApprovalStatus();
+      else if (a === 'listpending') data = await API.listPendingSignups();
+      else if (a === 'approvesignup') data = await API.approveSignup(body.uid);
+      else if (a === 'rejectsignup') data = await API.rejectSignup(body.uid);
+      else if (a === 'cancelsignup') data = await API.cancelSignupRequest();
+      else data = await API.signup(body);
+    }
     else if (path === '/api/login') data = await API.login(body);
     else if (path === '/api/logout') data = await API.logout();
     else if (path === '/api/session') data = await API.session();
@@ -236,7 +244,11 @@ $('authForm').addEventListener('submit', async (e) => {
     const data = await api(authMode === 'signup' ? '/api/signup' : '/api/login', body);
     S.user = data.user;
     cacheProfile(data.user);
-    enterApp();
+    // Entry gate: a new account waits for admin approval instead of
+    // entering the app (see gateToApp). A failed status read (offline)
+    // is an error, not a silent entry — the user retries the login.
+    const gate = await gateToApp();
+    if (gate.error) throw new Error(gate.error.message || 'অনুমোদনের স্থিতি যাচাই করা যায়নি। আবার চেষ্টা করুন।');
   } catch (err) {
     $('authError').textContent = err.message;
     $('authError').classList.remove('hidden');
@@ -244,6 +256,106 @@ $('authForm').addEventListener('submit', async (e) => {
     btn.disabled = false;
   }
 });
+
+/* ---------- signup approval: waiting screen + entry gate ----------
+ * A new account starts unapproved (approved: false). Until the admin
+ * approves it, the user waits here — the main app never opens. A
+ * missing `approved` field means approved (accounts created before
+ * this feature keep working). A rejected request shows the rejection
+ * on this same screen; the account stays unusable until the user
+ * cancels it and signs up again. */
+function showWaiting(status) {
+  if (status && status.username) {
+    S.user = { uid: API.currentUid(), name: status.name || '', username: status.username };
+  }
+  $('waitingUsername').textContent = status && status.username ? '@' + status.username : '—';
+  const rejected = status && status.signupStatus === 'rejected';
+  $('waitingStatus').textContent = rejected
+    ? 'অ্যাডমিন আপনার সাইন আপের অনুরোধ প্রত্যাখ্যান করেছেন। নতুন ইউজারনেম দিয়ে আবার সাইন আপ করতে চাইলে নিচে অনুরোধ বাতিল করুন।'
+    : 'আপনার অনুরোধ অ্যাডমিনের কাছে পাঠানো হয়েছে। অনুমোদন পেলেই অ্যাপটি ব্যবহার করতে পারবেন।';
+  $('waitingError').classList.add('hidden');
+  showView('waiting');
+}
+
+// The gate every entry path goes through. Returns { entered: true }
+// once the app is open, { waiting: true } on the waiting screen,
+// { noProfile: true } for a Google user who still needs the one-time
+// username setup, or { error } when the status could not be read
+// (offline) — the caller decides what to do with that.
+async function gateToApp() {
+  let st;
+  try {
+    st = await api('/api/signup', { action: 'approvalstatus' });
+  } catch (e) {
+    return { entered: false, error: e };
+  }
+  if (!st.hasProfile) return { entered: false, noProfile: true };
+  if (st.approved) {
+    S.user = { uid: API.currentUid(), name: st.name, username: st.username };
+    cacheProfile(S.user);
+    enterApp();
+    return { entered: true };
+  }
+  showWaiting(st);
+  return { entered: false, waiting: true };
+}
+
+// Leave the main app for the waiting screen (used when a session
+// restored from cache turns out to be unapproved once the network
+// is back). Mirrors the logout cleanup, minus the reload.
+function exitToWaiting(status) {
+  S.entered = false;
+  clearInterval(S.liveTimer); clearInterval(S.notifTimer); clearInterval(S.engineTimer);
+  if (S.navWatch != null) navigator.geolocation.clearWatch(S.navWatch);
+  showWaiting(status);
+}
+
+$('waitingRefreshBtn').onclick = async () => {
+  const btn = $('waitingRefreshBtn');
+  btn.disabled = true;
+  $('waitingError').classList.add('hidden');
+  try {
+    const st = await api('/api/signup', { action: 'approvalstatus' });
+    if (!st.hasProfile) { location.reload(); return; }
+    if (st.approved) {
+      S.user = { uid: API.currentUid(), name: st.name, username: st.username };
+      cacheProfile(S.user);
+      enterApp();
+    } else {
+      showWaiting(st);
+      toast('এখনো অনুমোদন হয়নি।');
+    }
+  } catch (e) {
+    $('waitingError').textContent = e.message || 'স্থিতি যাচাই করা যায়নি।';
+    $('waitingError').classList.remove('hidden');
+  } finally { btn.disabled = false; }
+};
+
+$('waitingCancelBtn').onclick = async () => {
+  if (!confirm('আপনার সাইন আপের অনুরোধ বাতিল হবে এবং আপনার অ্যাকাউন্ট মুছে যাবে। নিশ্চিত?')) return;
+  const btn = $('waitingCancelBtn');
+  btn.disabled = true;
+  $('waitingError').classList.add('hidden');
+  try {
+    const res = await api('/api/signup', { action: 'cancelsignup' });
+    clearCachedProfile();
+    if (res && res.accountDeleted === false) {
+      // Docs + request are gone, but the Auth account could not be
+      // deleted from this session (stale login) — say so plainly.
+      alert('অনুরোধ বাতিল হয়েছে, তবে অ্যাকাউন্টটি পুরোপুরি মোছা যায়নি। অ্যাডমিনকে জানান — তিনি Firebase থেকে অ্যাকাউন্টটি মুছে দেবেন।');
+    }
+    location.reload();
+  } catch (e) {
+    $('waitingError').textContent = e.message || 'বাতিল করা যায়নি।';
+    $('waitingError').classList.remove('hidden');
+  } finally { btn.disabled = false; }
+};
+
+$('waitingLogoutBtn').onclick = async () => {
+  try { await api('/api/logout', {}); } catch (e) { /* ignore */ }
+  clearCachedProfile();
+  location.reload();
+};
 
 /* ---------- session restore ----------
  * Firebase Auth persists the login in the browser, but the old boot()
@@ -278,6 +390,7 @@ function showView(which) {
   $('loadingView').classList.toggle('hidden', which !== 'loading');
   $('authView').classList.toggle('hidden', which !== 'auth');
   $('setupView').classList.toggle('hidden', which !== 'setup');
+  $('waitingView').classList.toggle('hidden', which !== 'waiting');
   $('mainView').classList.toggle('hidden', which !== 'main');
 }
 
@@ -343,10 +456,14 @@ async function afterGoogleSignIn() {
     return;
   }
   if (has.hasProfile) {
-    const data = await API.session();
-    S.user = data.user;
-    cacheProfile(data.user);
-    enterApp();
+    // Entry gate: a new Google account also waits for admin approval.
+    const gate = await gateToApp();
+    if (gate.error) {
+      $('authError').textContent = gate.error.message || 'অনুমোদনের স্থিতি যাচাই করা যায়নি।';
+      $('authError').classList.remove('hidden');
+      showView('auth');
+    }
+    // entered or waiting is handled inside gateToApp.
   } else {
     let prefill = { displayName: null };
     try { prefill = await api('/api/google', { action: 'prefill' }); } catch (e) { /* name stays empty */ }
@@ -452,6 +569,18 @@ async function boot() {
         }
       } catch (e) { /* offline — fall through to cached entry */ }
     }
+    // Approval gate — a pending account must wait, never enter. The
+    // read needs the network; if it fails (offline) enter from the
+    // cache as today, and the background session refresh below
+    // re-checks approval as soon as the network is back.
+    let approval = null;
+    try { approval = await API.getApprovalStatus(); } catch (e) { approval = null; }
+    if (approval && approval.hasProfile && !approval.approved) {
+      resolved = true;
+      clearTimeout(timer);
+      showWaiting(approval);
+      return;
+    }
     // Enter immediately from the cached profile — never block entry on
     // the network session read.
     S.user = (cached && cached.uid === uid) ? cached : { uid, name: 'রাইডার', username: '' };
@@ -462,8 +591,16 @@ async function boot() {
     for (let i = 0; i < 3; i++) {
       try {
         const data = await API.session();
-        S.user = data.user;
-        cacheProfile(data.user);
+        // Re-check approval now that the network is back: a cached
+        // entry made while offline may turn out to be unapproved.
+        let ap = null;
+        try { ap = await API.getApprovalStatus(); } catch (e) { ap = null; }
+        if (ap && ap.hasProfile && !ap.approved) { exitToWaiting(ap); return; }
+        // session() returns the public profile (no uid) — keep the uid
+        // the entry gate / cached profile already set, or the admin
+        // card and the live socket lose track of who I am.
+        S.user = { ...data.user, uid: API.currentUid() };
+        cacheProfile(S.user);
         $('profileName').textContent = S.user.name;
         $('profileUsername').textContent = '@' + S.user.username;
         $('myUsername').textContent = '@' + S.user.username;
@@ -1311,27 +1448,66 @@ function updateBadges(pending) {
  * fixes to Firestore itself. Everything here is guarded: on plain web
  * (or if the plugin is missing) bgPlugin() returns null and the app
  * works exactly as before, foreground-only, with zero errors. */
-function bgPlugin() {
-  if (typeof window === 'undefined' || !window.Capacitor) return null;
-  const Cap = window.Capacitor;
-  if (typeof Cap.registerPlugin !== 'function') return null;
-  if (!S._bgPlugin) {
+/** Web fallback for the background plugin (plain web / old APK): every
+ * method resolves to "not available" so the app keeps working
+ * foreground-only and never crashes. */
+function bgWebFallback() {
+  return {
+    start: async () => ({ started: false, reason: 'web' }),
+    stop: async () => ({ stopped: false, reason: 'web' }),
+    isRunning: async () => ({ running: false }),
+    requestFineLocation: async () => ({ granted: false }),
+    requestBackgroundLocation: async () => ({ granted: false }),
+    openBatteryOptimizationSettings: async () => ({}),
+    openAppSettings: async () => ({}),
+    refreshLiveToken: async () => ({}),
+    getLiveStatus: async () => ({ running: false, liveConfigured: false, liveConnected: false, queuedPoints: 0, teammates: [] }),
+  };
+}
+
+/** Probe the Capacitor bridge step by step and record what happened.
+ * Never throws. Returns { diag, plugin }: diag is pure data for
+ * formatBridgeDiag() (bg-health.js); plugin is the registered proxy
+ * (or null). Why this exists (2026-12-06, v7.1 phone evidence): the
+ * Profile showed "প্ল্যাটফর্ম: নেটিভ অ্যাপ (APK)" (window.Capacitor
+ * exists) AND "ব্যাকগ্রাউন্ড: এই ডিভাইসে নেই (ওয়েব)" (bgPlugin() null)
+ * in the SAME refresh — on paper Cap.registerPlugin() never returns
+ * null (double-register returns the existing proxy), so the failure
+ * must be one of the steps below, and only recording each step shows
+ * which one. Checks, in order: window.Capacitor present?
+ * registerPlugin a function? Cap.PluginHeaders (the native-injected
+ * plugin list) contains 'RiderBackgroundLocation'? registerPlugin()
+ * returns a proxy or throws (message recorded)? */
+function probeBridgeDiag() {
+  const diag = { capPresent: false, registerFn: false, registered: false, headerFound: undefined, registerError: null };
+  let plugin = null;
+  try {
+    const Cap = (typeof window !== 'undefined') ? window.Capacitor : undefined;
+    diag.capPresent = !!Cap;
+    if (!Cap) return { diag, plugin };
+    diag.registerFn = typeof Cap.registerPlugin === 'function';
     try {
-      S._bgPlugin = Cap.registerPlugin('RiderBackgroundLocation', {
-        web: () => ({
-          start: async () => ({ started: false, reason: 'web' }),
-          stop: async () => ({ stopped: false, reason: 'web' }),
-          isRunning: async () => ({ running: false }),
-          requestFineLocation: async () => ({ granted: false }),
-          requestBackgroundLocation: async () => ({ granted: false }),
-          openBatteryOptimizationSettings: async () => ({}),
-          openAppSettings: async () => ({}),
-          refreshLiveToken: async () => ({}),
-          getLiveStatus: async () => ({ running: false, liveConfigured: false, liveConnected: false, queuedPoints: 0, teammates: [] }),
-        }),
-      });
-    } catch (e) { return null; }
+      const headers = Cap.PluginHeaders;
+      if (Array.isArray(headers)) diag.headerFound = headers.some((h) => h && h.name === 'RiderBackgroundLocation');
+    } catch (e) { /* headers unreadable — leave undefined */ }
+    if (!diag.registerFn) return { diag, plugin };
+    try {
+      plugin = Cap.registerPlugin('RiderBackgroundLocation', { web: bgWebFallback });
+      diag.registered = !!plugin;
+    } catch (e) {
+      diag.registerError = String((e && e.message) || e).slice(0, 60);
+    }
+  } catch (e) {
+    diag.registerError = String((e && e.message) || e).slice(0, 60);
   }
+  return { diag, plugin };
+}
+
+function bgPlugin() {
+  if (S._bgPlugin) return S._bgPlugin;
+  const { diag, plugin } = probeBridgeDiag();
+  S._bridgeDiag = diag;
+  if (plugin) S._bgPlugin = plugin;
   return S._bgPlugin;
 }
 
@@ -1419,16 +1595,24 @@ function isNativeApp() {
 async function refreshBgStatus() {
   const el = $('bgStatus');
   const pl = $('platformStatus');
+  const dg = $('bridgeDiag');
   if (pl) pl.textContent = isNativeApp() ? 'প্ল্যাটফর্ম: নেটিভ অ্যাপ (APK)' : 'প্ল্যাটফর্ম: ওয়েব (ব্রাউজার)';
   if (!el) return;
+  // isRunning is called directly (not via bgCall) so a thrown error is
+  // recorded for the diagnostic line instead of being swallowed.
+  let isRunning = null; let isRunningError = null;
   try {
-    const st = await bgCall('isRunning');
-    if (st && typeof st.running === 'boolean') S._bgLive = st.running;
-  } catch (e) { /* keep the last known state */ }
+    const p = bgPlugin();
+    if (p && typeof p.isRunning === 'function') {
+      const st = await p.isRunning({});
+      if (st && typeof st.running === 'boolean') { S._bgLive = st.running; isRunning = st.running; }
+    }
+  } catch (e) { isRunningError = String((e && e.message) || e).slice(0, 60); }
   el.textContent = backgroundStatusText({
     hasPlugin: !!bgPlugin(), deliveryOn: S.deliveryOn,
     liveRunning: S._bgLive, everStarted: S._bgEverStarted,
   });
+  if (dg) dg.textContent = formatBridgeDiag({ ...(S._bridgeDiag || {}), isRunning, isRunningError });
 }
 
 /** Quiet self-heal: if Delivery is ON and a background start succeeded
@@ -1866,8 +2050,57 @@ async function loadTeam() {
       out.appendChild(li);
     });
     if (!out.children.length) out.innerHTML = '<li class="muted">আপনি কোনো অনুরোধ পাঠাননি।</li>';
+
+    loadPendingSignups();
   } catch (e) {
     console.warn('team load failed', e);
+  }
+}
+
+/* ---------- admin: pending signup approvals ----------
+ * Visible ONLY to the admin (Miraj @miraj28, ADMIN_UID). Lists new
+ * accounts waiting for approval, with Approve / Reject. Everyone else
+ * never sees the card — and the API enforces it too (403). */
+async function loadPendingSignups() {
+  const card = $('adminSignupCard');
+  if (!S.user || S.user.uid !== ADMIN_UID) { card.classList.add('hidden'); return; }
+  card.classList.remove('hidden');
+  const list = $('signupRequestList');
+  try {
+    const data = await api('/api/signup', { action: 'listpending' });
+    const badge = $('signupPendingBadge');
+    badge.textContent = data.requests.length || 0;
+    badge.classList.toggle('hidden', !data.requests.length);
+    list.innerHTML = '';
+    data.requests.forEach((r) => {
+      const li = document.createElement('li');
+      const when = r.createdAt ? ' <span class="muted">' + escapeHtml(fmtDate(r.createdAt) + ' ' + fmtTime(r.createdAt)) + '</span>' : '';
+      li.innerHTML = '<span><strong>' + escapeHtml(r.displayName || r.username) + '</strong> <span class="muted">@' + escapeHtml(r.username) + '</span>' + when + '</span>';
+      const wrap = document.createElement('span'); wrap.className = 'row-actions';
+      const ok = document.createElement('button'); ok.className = 'btn small primary'; ok.type = 'button'; ok.textContent = 'অনুমোদন';
+      ok.onclick = async () => {
+        try {
+          await api('/api/signup', { action: 'approvesignup', uid: r.uid });
+          toast('অনুমোদন করা হয়েছে।');
+          loadPendingSignups();
+        } catch (e) { toast(e.message || 'অনুমোদন করা যায়নি।'); }
+      };
+      const no = document.createElement('button'); no.className = 'btn small'; no.type = 'button'; no.textContent = 'প্রত্যাখ্যান';
+      no.onclick = async () => {
+        if (!confirm((r.displayName || r.username) + ' এর সাইন আপের অনুরোধ প্রত্যাখ্যান করবেন?')) return;
+        try {
+          await api('/api/signup', { action: 'rejectsignup', uid: r.uid });
+          toast('প্রত্যাখ্যান করা হয়েছে।');
+          loadPendingSignups();
+        } catch (e) { toast(e.message || 'প্রত্যাখ্যান করা যায়নি।'); }
+      };
+      wrap.append(ok, no); li.appendChild(wrap);
+      list.appendChild(li);
+    });
+    if (!data.requests.length) list.innerHTML = '<li class="muted">কোনো অপেক্ষমাণ সাইন আপের অনুরোধ নেই।</li>';
+  } catch (e) {
+    console.warn('pending signups load failed', e);
+    list.innerHTML = '<li class="muted">অনুরোধগুলো লোড করা যায়নি।</li>';
   }
 }
 

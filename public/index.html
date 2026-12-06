@@ -49,7 +49,7 @@
         <p id="authError" class="error hidden"></p>
         <button id="authSubmit" class="btn primary big" type="submit">লগ ইন</button>
       </form>
-      <p class="hint">সাইন আপ করলেই আপনার নিজের টিম তৈরি হয়ে যাবে।<br>কোনো ডেমো রাইডার নেই — শুধু আসল অ্যাকাউন্ট।</p>
+      <p class="hint">সাইন আপ করলে অ্যাডমিনের অনুমোদনের পর আপনার টিম তৈরি হয়ে যাবে।<br>কোনো ডেমো রাইডার নেই — শুধু আসল অ্যাকাউন্ট।</p>
     </div>
   </section>
 
@@ -70,6 +70,21 @@
         <p id="setupError" class="error hidden"></p>
         <button id="setupSubmit" class="btn primary big" type="submit">সংরক্ষণ করুন</button>
       </form>
+    </div>
+  </section>
+
+  <!-- ===== Waiting for admin approval (new signups) ===== -->
+  <section id="waitingView" class="view hidden">
+    <div class="auth-card">
+      <div class="logo"><img src="logo.png" alt="Rider Team" class="auth-logo"></div>
+      <h1>অ্যাডমিনের অনুমোদনের অপেক্ষায়</h1>
+      <p class="subtitle">আপনার অ্যাকাউন্টের অনুরোধ অ্যাডমিনের কাছে পাঠানো হয়েছে। অনুমোদন পেলেই অ্যাপটি ব্যবহার করতে পারবেন।</p>
+      <p>ইউজারনেম: <strong id="waitingUsername">@—</strong></p>
+      <p id="waitingStatus" class="muted"></p>
+      <p id="waitingError" class="error hidden"></p>
+      <button id="waitingRefreshBtn" class="btn primary big" type="button">স্থিতি যাচাই করুন</button>
+      <button id="waitingCancelBtn" class="btn danger big" type="button">অনুরোধ বাতিল করুন</button>
+      <button id="waitingLogoutBtn" class="btn big" type="button">লগ আউট</button>
     </div>
   </section>
 
@@ -149,6 +164,11 @@
         <div class="card-title"><span class="title-icon">📩</span><h2>যোগ দেওয়ার অনুরোধ <span id="pendingBadge" class="badge hidden">0</span></h2></div>
         <ul id="requestList" class="list"></ul>
       </div>
+      <!-- Admin only: pending signup approvals (hidden for everyone else) -->
+      <div id="adminSignupCard" class="card hidden">
+        <div class="card-title"><span class="title-icon">🛡️</span><h2>সাইন আপের অনুরোধ <span id="signupPendingBadge" class="badge hidden">0</span></h2></div>
+        <ul id="signupRequestList" class="list"></ul>
+      </div>
       <div class="card">
         <div class="card-title"><span class="title-icon">ℹ️</span><h2>আমি যে টিমগুলোতে আছি</h2></div>
         <ul id="joinedList" class="list"></ul>
@@ -217,6 +237,7 @@
           <span id="engineBattery">—</span>
           <span id="bgStatus">ব্যাকগ্রাউন্ড: —</span>
           <span id="platformStatus">প্ল্যাটফর্ম: —</span>
+          <span id="bridgeDiag">ব্রিজ: —</span>
           <div class="saver-radio" id="batterySaverGroup" role="radiogroup" aria-label="ব্যাটারি সেভার">
             <label class="saver-opt" data-saver-opt="on"><input type="radio" name="batterySaverMode" value="on"> অন</label>
             <label class="saver-opt selected" data-saver-opt="off"><input type="radio" name="batterySaverMode" value="off" checked> অফ</label>
