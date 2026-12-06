@@ -104,9 +104,15 @@ public class RiderBackgroundLocationPlugin extends Plugin {
 
     @PluginMethod
     public void isRunning(PluginCall call) {
+        // "running" is the service object alive RIGHT NOW. A merely
+        // persisted start (KEY_RUNNING) must NOT count: the OS may have
+        // killed the service since, and the JS self-heal restarts it
+        // when Delivery is ON but the service is dead. "persisted"
+        // stays available so the app can tell "started once, now dead"
+        // from "never started".
         boolean persisted = prefs().getBoolean(KEY_RUNNING, false);
         JSObject ret = new JSObject();
-        ret.put("running", RiderLocationService.sRunning || persisted);
+        ret.put("running", RiderLocationService.sRunning);
         ret.put("persisted", persisted);
         call.resolve(ret);
     }

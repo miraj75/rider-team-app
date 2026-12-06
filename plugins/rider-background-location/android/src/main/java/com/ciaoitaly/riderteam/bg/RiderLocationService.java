@@ -33,9 +33,11 @@ import java.util.concurrent.Executors;
  * Foreground service that keeps sharing the rider's location while the
  * app is in the background or the phone is locked.
  *
- * Battery: FusedLocationProvider, 60 s interval / 30 s fastest / 25 m
- * displacement, high accuracy — the same numbers as the web engine's
- * "moving" mode, and the service only runs while Delivery is ON.
+ * Battery: FusedLocationProvider, 20 s interval / 10 s fastest / 15 m
+ * displacement, high accuracy — dense enough that a ridden route draws
+ * winding along the streets (the 60 s / 25 m setting recorded only
+ * ~12 fixes for a 12-minute ride, and a single missed fix left a
+ * straight chord). The service only runs while Delivery is ON.
  * It survives process death (START_STICKY, params in SharedPreferences)
  * and phone reboot (BootReceiver).
  *
@@ -144,9 +146,9 @@ public class RiderLocationService extends Service {
     private void startLocationUpdates() {
         if (locationCallback != null) return; // already running
         if (fused == null) fused = LocationServices.getFusedLocationProviderClient(this);
-        LocationRequest request = new LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 60_000)
-                .setMinUpdateIntervalMillis(30_000)
-                .setMinUpdateDistanceMeters(25f)
+        LocationRequest request = new LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 20_000)
+                .setMinUpdateIntervalMillis(10_000)
+                .setMinUpdateDistanceMeters(15f)
                 .build();
         locationCallback = new LocationCallback() {
             @Override
