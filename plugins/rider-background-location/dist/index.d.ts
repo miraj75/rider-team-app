@@ -19,11 +19,12 @@ export interface LiveStatus {
 
 export interface RiderBackgroundLocationPlugin {
   /** Start the foreground location service. Returns { started: boolean, live?: boolean }.
-   * wsUrl + teamId are optional and must be given together: when both are present the
-   * service sends live fixes over the WebSocket to the team's Durable Object room and
-   * uses Firestore only for batched route history; without them it keeps the original
+   * wsUrl + teamIds are optional and must be given together: when both are present the
+   * service sends live fixes over one WebSocket per team room (own team + joined teams)
+   * and uses Firestore only for batched route history; without them it keeps the original
    * Firestore live path. wsUrl is the Worker base (e.g. wss://<worker-domain>); the
-   * service appends /room/<teamId>?token=... itself. */
+   * service appends /room/<teamId>?token=... itself. teamId (singular, own team) stays
+   * as a fallback for older callers that only pass one room. */
   start(options: {
     uid: string;
     username: string;
@@ -33,6 +34,7 @@ export interface RiderBackgroundLocationPlugin {
     alertRadius?: number;
     wsUrl?: string;
     teamId?: string;
+    teamIds?: string[];
   }): Promise<{ started: boolean; live?: boolean; reason?: string }>;
   /** Stop the foreground location service. */
   stop(): Promise<{ stopped: boolean; reason?: string }>;

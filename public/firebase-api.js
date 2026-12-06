@@ -265,15 +265,44 @@ export function createRiderApi(store, opts = {}) {
   // denied by the rules (owner-only reads), so dedup lives here instead.
   const nearbyAlertAt = new Map(); // key "whomUid>whoUid" -> ts of last alert
 
-  /** All uids that share a team with me (teammates + me), from my teams list. */
-  async function myTeamUids(user) {
+  /** Team-owner uids for every team I belong to: my own team, the teams
+   * listed in my user doc, AND every team whose `members` array
+   * contains my uid (teams I joined). The array-contains query is the
+   * live source of truth — it does not depend on my user doc's `teams`
+   * array being up to date (that bookkeeping can go stale: a member
+   * added before it existed, or an interrupted write, leaves it
+   * missing an owner uid while the team doc's `members` is correct).
+   * Shaped team docs carry `id` (the doc id = owner uid for teams
+   * docs) and the stored `ownerUid` field; prefer ownerUid, fall back
+   * to id. Leave/remove updates `members`, so the team drops out of
+   * the next query automatically — no cleanup needed here. */
+  async function myTeamOwnerUids(user) {
     const owners = new Set([...(user.teams || []), user.uid]);
+    const joined = await db.query('teams', [{ field: 'members', op: 'array-contains', value: user.uid }]);
+    for (const t of joined || []) {
+      const owner = t.ownerUid || t.id;
+      if (owner) owners.add(owner);
+    }
+    return owners;
+  }
+
+  /** All uids that share a team with me (teammates + me). A team I
+   * own AND am a member of is read once (owners is a Set). */
+  async function myTeamUids(user) {
+    const owners = await myTeamOwnerUids(user);
     const out = new Set([user.uid]);
     for (const ownerUid of owners) {
       const team = await db.get('teams', ownerUid);
       if (team) for (const m of team.members || []) out.add(m);
     }
     return out;
+  }
+
+  /** Team-owner uids for the WS live path (sibling contract): every
+   * team I am a member of, INCLUDING my own team (my own uid). */
+  async function getMyTeamOwnerUids() {
+    const user = await requireMe();
+    return [...await myTeamOwnerUids(user)];
   }
 
   /** Public view of a team: members + pending requests resolved to names. */
@@ -955,6 +984,7 @@ export function createRiderApi(store, opts = {}) {
     getTeamState, renameTeam, removeMember, leaveTeam,
     requestJoinByUsername, respondToRequest, cancelJoinRequest,
     updateLocation, appendTrackPoints, getLiveTeam, getHistory,
+    getMyTeamOwnerUids,
     getNotifications, markNotificationsRead,
     // Road lookup for the client-side proximity toast (same Nominatim
     // geocoder the server path uses; null when no geocoder was injected).

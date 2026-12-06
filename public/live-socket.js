@@ -29,6 +29,18 @@ export const LIVE_SEND_MIN_INTERVAL_MS = 900;
 export const LIVE_HEARTBEAT_MS = 20000;
 /** Reconnect backoff cap. */
 export const LIVE_MAX_BACKOFF_MS = 60000;
+/** A live fix older than this is stale and must never be shown
+ * (same 10-minute freshness rule as the Firestore live path). */
+export const LIVE_MAX_AGE_MS = 10 * 60 * 1000;
+
+/** True when a fix timestamp is fresh enough to show (a missing
+ * timestamp counts as now — the same treatment handleLiveState gave
+ * it before this helper existed). */
+export function isFreshTs(ts, now) {
+  if (ts == null) return true;
+  const n = (now == null ? Date.now() : now);
+  return (n - ts) <= LIVE_MAX_AGE_MS;
+}
 
 /**
  * Reconnect delay for the nth consecutive failed attempt (0-based):
@@ -339,4 +351,140 @@ export function createLiveSocket(url, getToken, handlers, opts) {
 /** Convenience wrapper matching the shared-protocol signature. */
 export function connect(url, getToken, handlers, opts) {
   return createLiveSocket(url, getToken, handlers, opts);
+}
+
+/**
+ * Merge the WS rider set with a Firestore rider list (getLiveTeam),
+ * fresher updatedAt wins per uid. A Firestore row only replaces a WS
+ * row when it is STRICTLY fresher — a stale doc read must never
+ * clobber a live WS fix — and a Firestore-only rider is added, so a
+ * teammate whose WS room is down still shows while the Firestore path
+ * sees them. Pure: neither input is mutated.
+ */
+export function mergeLiveRiders(wsRiders, firestoreRiders) {
+  const byUid = new Map();
+  for (const r of wsRiders || []) {
+    if (r && typeof r.uid === 'string' && r.uid) byUid.set(r.uid, r);
+  }
+  for (const f of firestoreRiders || []) {
+    if (!f || typeof f.uid !== 'string' || !f.uid) continue;
+    const cur = byUid.get(f.uid);
+    if (!cur || (f.updatedAt || 0) > (cur.updatedAt || 0)) byUid.set(f.uid, f);
+  }
+  return [...byUid.values()];
+}
+
+/**
+ * Multi-room rider store: merges the state/loc/join/leave feeds of
+ * several team rooms (one socket per team I'm a member of) into a
+ * single rider set, so the map never shows a teammate twice and a
+ * room never wipes another room's riders.
+ *
+ * Rules:
+ *  - A room's `state` snapshot is authoritative FOR THAT ROOM ONLY:
+ *    it replaces that room's rows, never another room's.
+ *  - A fresher fix is never clobbered by an older snapshot for the
+ *    same uid in the same room (out-of-order state after a loc).
+ *  - Stale rows (ts older than maxAgeMs, default LIVE_MAX_AGE_MS)
+ *    are dropped on arrival and skipped on read.
+ *  - `leave` / `dropRoom` removes the uid/room; a rider survives
+ *    while ANY room still reports them.
+ *  - `join` records presence without a position (onlineUids, not
+ *    riders): a joined rider with no fix yet has no marker to draw.
+ *
+ * Pure and unit-testable (opts.now injects the clock); app.js owns
+ * the display enrichment (names, todayKm) on top of riders().
+ */
+export function createMultiRoomStore(opts) {
+  const o = opts || {};
+  const maxAgeMs = o.maxAgeMs != null ? o.maxAgeMs : LIVE_MAX_AGE_MS;
+  const nowFn = o.now || (() => Date.now());
+  // teamId -> Map uid -> rider row | null (null = joined, no fix yet)
+  const rooms = new Map();
+
+  function isFresh(r) {
+    return r && (r.ts == null || nowFn() - r.ts <= maxAgeMs);
+  }
+  function norm(r) {
+    return {
+      uid: r.uid, lat: r.lat, lng: r.lng,
+      spd: r.spd != null ? r.spd : null,
+      hdg: r.hdg != null ? r.hdg : null,
+      acc: r.acc != null ? r.acc : null,
+      ts: r.ts != null ? r.ts : null,
+    };
+  }
+  /** Merged rider set: freshest row per uid across all rooms. */
+  function merged() {
+    const out = new Map();
+    for (const room of rooms.values()) {
+      for (const [uid, r] of room) {
+        if (!isFresh(r)) continue;
+        const cur = out.get(uid);
+        if (!cur || (r.ts || 0) > (cur.ts || 0)) out.set(uid, r);
+      }
+    }
+    return [...out.values()];
+  }
+  function roomFor(teamId) {
+    let room = rooms.get(teamId);
+    if (!room) { room = new Map(); rooms.set(teamId, room); }
+    return room;
+  }
+
+  return {
+    /** Replace one room's rows with its state snapshot. Returns the merged set. */
+    applyState(teamId, riders) {
+      const room = new Map();
+      const prev = rooms.get(teamId);
+      for (const r of riders || []) {
+        if (!r || typeof r.uid !== 'string' || !r.uid) continue;
+        if (!isFresh(r)) continue; // stale snapshot row — never shown
+        const old = prev ? prev.get(r.uid) : null;
+        // An older snapshot must not clobber a fresher fix already seen.
+        room.set(r.uid, (old && (old.ts || 0) > (r.ts || 0)) ? old : norm(r));
+      }
+      rooms.set(teamId, room);
+      return merged();
+    },
+    /** One fix from one room. Returns the merged set. */
+    applyLoc(teamId, fix) {
+      if (!fix || typeof fix.uid !== 'string' || !fix.uid) return merged();
+      if (!isFresh(fix)) return merged(); // stale fix ignored
+      roomFor(teamId).set(fix.uid, norm(fix));
+      return merged();
+    },
+    /** Presence only (no position yet). Returns the merged set. */
+    applyJoin(teamId, uid) {
+      if (typeof uid !== 'string' || !uid) return merged();
+      const room = roomFor(teamId);
+      if (!room.has(uid)) room.set(uid, null);
+      return merged();
+    },
+    /** One rider left one room. Returns the merged set. */
+    applyLeave(teamId, uid) {
+      const room = rooms.get(teamId);
+      if (room) room.delete(uid);
+      return merged();
+    },
+    /** A whole room was left (I left / was removed). Returns the merged set. */
+    dropRoom(teamId) {
+      rooms.delete(teamId);
+      return merged();
+    },
+    /** Current merged rider set (fresh rows only). */
+    riders() { return merged(); },
+    /** Uids reported online by any room (includes join-only, no-fix riders). */
+    onlineUids() {
+      const out = new Set();
+      for (const room of rooms.values()) {
+        for (const [uid, r] of room) {
+          if (r === null || isFresh(r)) out.add(uid);
+        }
+      }
+      return out;
+    },
+    roomIds() { return [...rooms.keys()]; },
+    hasRoom(teamId) { return rooms.has(teamId); },
+  };
 }
