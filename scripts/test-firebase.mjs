@@ -124,6 +124,18 @@ class MockDB {
     arr.push(JSON.parse(JSON.stringify(value)));
     col.set(id, { ...d, [field]: arr });
   }
+  async removeFromArray(coll, id, field, value) {
+    // Mirror of Firestore arrayRemove: removes the first deep-equal
+    // element; a missing doc or a non-matching value is a no-op.
+    const col = this._col(coll);
+    if (!col.has(id)) return;
+    const d = col.get(id);
+    const arr = Array.isArray(d[field]) ? [...d[field]] : [];
+    const target = JSON.stringify(value);
+    const idx = arr.findIndex((v) => JSON.stringify(v) === target);
+    if (idx >= 0) arr.splice(idx, 1);
+    col.set(id, { ...d, [field]: arr });
+  }
   async delete(coll, id) { this._col(coll).delete(id); }
   async add(coll, data) {
     const id = 'doc_' + Math.random().toString(36).slice(2, 10);
@@ -226,6 +238,59 @@ await asUser(uidA, async () => {
   const teamA2 = await api.getTeamState();
   check('B is now a member of A team', teamA2.ownTeam.members.some((m) => m.username === 'sakib'), JSON.stringify(teamA2));
 });
+
+/* ---- 7b. Cancel (withdraw) a sent join request ---- */
+const k = await api.signup({ name: 'Karim Hossain', username: 'karim', password: 'karim123' });
+const uidK = auth.currentUid();
+check('signup K (karim) succeeds', k.ok === true, JSON.stringify(k));
+await asUser(uidK, async () => {
+  const joinReq = await api.requestJoinByUsername('miraj');
+  check('K requests join by username "miraj"', joinReq.ok === true, JSON.stringify(joinReq));
+  const meK = await db.get('users', uidK);
+  const outK = (meK.outgoing || []).find((o) => o.to === 'miraj');
+  check('K outgoing entry stores the join notification (for cancel cleanup)',
+    !!outK && outK.status === 'pending' && !!outK.notif && outK.notif.type === 'join_request', JSON.stringify(outK));
+});
+const notifsA0 = await db.get('notifications', uidA);
+check('A got a join_request notification from K',
+  !!notifsA0 && notifsA0.items.some((n) => n.type === 'join_request' && n.from === 'karim'),
+  JSON.stringify(notifsA0 && notifsA0.items));
+await asUser(uidA, async () => {
+  const teamA = await api.getTeamState();
+  check('A sees K pending (pendingCount 1)', teamA.pendingCount === 1, JSON.stringify(teamA));
+});
+await asUser(uidK, async () => {
+  const cancel = await api.cancelJoinRequest('miraj');
+  check('K cancels the sent request', cancel.ok === true, JSON.stringify(cancel));
+  const meK2 = await db.get('users', uidK);
+  check('K outgoing no longer lists miraj pending',
+    !(meK2.outgoing || []).some((o) => o.to === 'miraj' && o.status === 'pending'), JSON.stringify(meK2.outgoing));
+  let againErr = null;
+  try { await api.cancelJoinRequest('miraj'); } catch (e) { againErr = e; }
+  check('cancel of a non-existent request is a clear 404', !!againErr && againErr.status === 404, againErr && againErr.message);
+});
+const teamAAfter = await db.get('teams', uidA);
+check('A team no longer has K pending request',
+  !(teamAAfter.requests || []).some((r) => r.fromUid === uidK && r.status === 'pending'), JSON.stringify(teamAAfter.requests));
+const notifsA1 = await db.get('notifications', uidA);
+check('join_request notification from K removed from A',
+  !!notifsA1 && !notifsA1.items.some((n) => n.type === 'join_request' && n.from === 'karim'),
+  JSON.stringify(notifsA1 && notifsA1.items));
+// A different user cannot cancel someone else's request:
+const n = await api.signup({ name: 'Nasir Uddin', username: 'nasir', password: 'nasir123' });
+const uidN = auth.currentUid();
+check('signup N (nasir) succeeds', n.ok === true, JSON.stringify(n));
+await asUser(uidN, async () => {
+  await api.requestJoinByUsername('miraj');
+});
+let otherErr = null;
+await asUser(uidB, async () => {
+  try { await api.cancelJoinRequest('miraj'); } catch (e) { otherErr = e; }
+});
+check('a different user cannot cancel N request (404, nothing removed)', !!otherErr && otherErr.status === 404, otherErr && otherErr.message);
+const teamAAfter2 = await db.get('teams', uidA);
+check('N request still pending after B failed cancel',
+  (teamAAfter2.requests || []).some((r) => r.fromUid === uidN && r.status === 'pending'), JSON.stringify(teamAAfter2.requests));
 
 /* ---- 8. B posts locations (delivery on) ---- */
 let lastKm = 0;
@@ -379,6 +444,78 @@ check('stationary teammate shows দাঁড়িয়ে আছে',
     && n.text && n.text.includes('দাঁড়িয়ে আছে')),
   JSON.stringify(nearStill && nearStill.nearby));
 
+/* ---- 11e. Joined-team visibility: B sees A (B joined A's team, doesn't own it) ----
+ * The live bug (6 Dec): a member's user doc `teams` array can be
+ * missing the owner uid even though the team doc's `members` lists
+ * them — so myTeamUids must find joined teams by QUERYING teams
+ * where members array-contains my uid, not by trusting `teams`.
+ * Simulate that stale state here: strip uidA from B's `teams` array
+ * in the db, then every check below can only pass via the query. */
+const meB0 = await db.get('users', uidB);
+await db.set('users', uidB, { teams: [uidB] }, { merge: true });
+check('setup: B teams array stripped to own team only (simulates stale live state)',
+  (await db.get('users', uidB)).teams.length === 1 && (await db.get('users', uidB)).teams[0] === uidB,
+  JSON.stringify(meB0 && meB0.teams));
+await asUser(uidB, async () => {
+  const ownersB = await api.getMyTeamOwnerUids();
+  check('getMyTeamOwnerUids (B) returns own + joined owner uids via query',
+    Array.isArray(ownersB) && ownersB.includes(uidB) && ownersB.includes(uidA) && ownersB.length === 2,
+    JSON.stringify(ownersB));
+  const liveB = await api.getLiveTeam();
+  check('B sees A live via the joined team (query path, teams array stale)',
+    liveB.riders.some((r) => r.username === 'miraj'), JSON.stringify(liveB));
+  check('B sees himself live too',
+    liveB.riders.some((r) => r.username === 'sakib' && r.isMe), JSON.stringify(liveB));
+});
+// A joined nobody: only his own uid.
+await asUser(uidA, async () => {
+  const ownersA = await api.getMyTeamOwnerUids();
+  check('getMyTeamOwnerUids (A) returns only own uid (joined nobody)',
+    Array.isArray(ownersA) && ownersA.length === 1 && ownersA[0] === uidA,
+    JSON.stringify(ownersA));
+});
+const apiGeo3 = createRiderApi(store, { geocode: async () => 'Via Casilina' });
+let nearJoined;
+await asUser(uidB, async () => {
+  nearJoined = await apiGeo3.updateLocation({
+    lat: ROME.lat + 4 * 0.001, lng: ROME.lng + 4 * 0.001,
+    speed: 3, heading: 90, deliveryOn: true, alertRadius: 500,
+  });
+});
+check('proximity alert fires for a joined-team member (B next to A)',
+  !!nearJoined && nearJoined.nearby.some((n) => n.username === 'miraj'
+    && n.text && n.text.includes('তোমার কাছে আছে')),
+  JSON.stringify(nearJoined && nearJoined.nearby));
+const locB2 = await db.get('locations', uidB);
+check("B location sharedWith includes A (joined team, query path)",
+  !!locB2 && locB2.sharedWith.includes(uidA) && locB2.sharedWith.includes(uidB),
+  JSON.stringify(locB2 && locB2.sharedWith));
+
+/* ---- 11f. B leaves A's team: the joined team drops out live ---- */
+await asUser(uidB, async () => {
+  const leave = await api.leaveTeam('miraj');
+  check('B leaves A team', leave.ok === true, JSON.stringify(leave));
+  const ownersAfter = await api.getMyTeamOwnerUids();
+  check('getMyTeamOwnerUids (B) drops A after leaving',
+    Array.isArray(ownersAfter) && ownersAfter.includes(uidB) && !ownersAfter.includes(uidA),
+    JSON.stringify(ownersAfter));
+  const liveAfterLeave = await api.getLiveTeam();
+  check('B no longer sees A live after leaving',
+    !liveAfterLeave.riders.some((r) => r.username === 'miraj'), JSON.stringify(liveAfterLeave));
+});
+// B rejoins so the later removeMember test (§13) still has a member to remove.
+await asUser(uidB, async () => {
+  const rejoin = await api.requestJoinByUsername('miraj');
+  check('B re-requests join after leaving', rejoin.ok === true, JSON.stringify(rejoin));
+});
+await asUser(uidA, async () => {
+  const reapprove = await api.respondToRequest('sakib', true);
+  check('A re-approves B after re-join', reapprove.ok === true && reapprove.approved === true, JSON.stringify(reapprove));
+  const teamRe = await db.get('teams', uidA);
+  check('B is a member of A team again after re-approval',
+    (teamRe.members || []).includes(uidB), JSON.stringify(teamRe && teamRe.members));
+});
+
 /* ---- 12. History of a non-teammate is forbidden ---- */
 const c = await api.signup({ name: 'Third Rider', username: 'third', password: 'third123' });
 const uidC = auth.currentUid();
@@ -393,7 +530,26 @@ await asUser(uidA, async () => {
   check('A removes B', remove.ok === true && !remove.team.members.some((m) => m.username === 'sakib'), JSON.stringify(remove));
   const liveAfter = await api.getLiveTeam();
   check('B no longer visible after removal', !liveAfter.riders.some((r) => r.username === 'sakib'));
+  // Direct myTeamUids evidence: A's next location no longer shares with B.
+  await api.updateLocation({
+    lat: ROME.lat + 4 * 0.001, lng: ROME.lng + 4 * 0.001,
+    deliveryOn: true, alertRadius: 500,
+  });
 });
+const locAAfterRemove = await db.get('locations', uidA);
+check('A location sharedWith drops B after removal (owner myTeamUids)',
+  !!locAAfterRemove && !locAAfterRemove.sharedWith.includes(uidB),
+  JSON.stringify(locAAfterRemove && locAAfterRemove.sharedWith));
+await asUser(uidB, async () => {
+  await api.updateLocation({
+    lat: ROME.lat + 5 * 0.001, lng: ROME.lng + 5 * 0.001,
+    deliveryOn: true, alertRadius: 500,
+  });
+});
+const locBAfterRemove = await db.get('locations', uidB);
+check('removed member no longer shares with the ex-owner team (member myTeamUids)',
+  !!locBAfterRemove && !locBAfterRemove.sharedWith.includes(uidA) && locBAfterRemove.sharedWith.includes(uidB),
+  JSON.stringify(locBAfterRemove && locBAfterRemove.sharedWith));
 
 /* ---- 14. Logout kills the session ---- */
 await asUser(uidB, async () => {

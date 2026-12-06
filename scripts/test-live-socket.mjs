@@ -13,10 +13,10 @@
  * Usage: node scripts/test-live-socket.mjs
  */
 import {
-  LIVE_SEND_MIN_INTERVAL_MS, LIVE_HEARTBEAT_MS,
-  backoffDelayMs, buildRoomUrl, chooseLivePath,
+  LIVE_SEND_MIN_INTERVAL_MS, LIVE_HEARTBEAT_MS, LIVE_MAX_AGE_MS,
+  backoffDelayMs, buildRoomUrl, chooseLivePath, isFreshTs,
   parseServerMessage, interpolateLatLng, MarkerGlider,
-  createLiveSocket,
+  createLiveSocket, createMultiRoomStore, mergeLiveRiders,
 } from '../public/live-socket.js';
 import { LIVE_WS_URL } from '../public/live-config.js';
 import { createTrackBatcher } from '../public/track-batch.js';
@@ -87,9 +87,13 @@ function makeSocket(handlers, opts) {
   };
 }
 
-/* ---------- 0. WS disabled by default ---------- */
-check('live-config: LIVE_WS_URL is empty by default (WS path disabled)',
-  LIVE_WS_URL === '', JSON.stringify(LIVE_WS_URL));
+/* ---------- 0. WS enabled: live Worker deployed (6 Dec 2026) ---------- */
+/* Was "empty by default" until the Worker was deployed and verified live
+ * (health {"ok":true}; non-member gets 403). The URL is the deployed
+ * rider-team-live Worker; if the socket drops, the app falls back to
+ * Firestore, so this never breaks tracking. */
+check('live-config: LIVE_WS_URL points at the deployed Worker',
+  LIVE_WS_URL === 'wss://rider-team-live.miraj75.workers.dev', JSON.stringify(LIVE_WS_URL));
 
 /* ---------- 1. Reconnect backoff sequence ---------- */
 check('backoff: 1s, 2s, 4s, 8s, 16s (rand=0)',
@@ -396,6 +400,23 @@ check('fallback: undefined URL -> Firestore path',
           const k = key(coll, id);
           docs.set(k, { ...(docs.get(k) || {}), ...partial });
         },
+        // Same query semantics as the real adapter / MockDB in
+        // test-firebase.mjs (the store interface documents query).
+        async query(coll, filters) {
+          const out = [];
+          for (const [k, d] of docs) {
+            if (!k.startsWith(coll + '/')) continue;
+            let ok = true;
+            for (const f of filters || []) {
+              if (f.op === '==') { if (d[f.field] !== f.value) ok = false; }
+              else if (f.op === 'array-contains') {
+                if (!Array.isArray(d[f.field]) || !d[f.field].includes(f.value)) ok = false;
+              } else throw new Error('unsupported op ' + f.op);
+            }
+            if (ok) out.push(JSON.parse(JSON.stringify({ id: k.slice(coll.length + 1), ...d })));
+          }
+          return out;
+        },
       },
       auth: { currentUid: () => 'u1' },
     };
@@ -427,6 +448,144 @@ check('fallback: undefined URL -> Firestore path',
     (await api.appendTrackPoints([])).appended === 0 && store.sets() - before === 1);
   check('batch append: invalid points skipped without breaking the batch',
     (await api.appendTrackPoints([{ lat: 999, lng: 0, ts: 2000000 }, { lat: 41.9, lng: 12.52, ts: 2001000 }])).appended === 1);
+}
+
+/* ---------- 12. Multi-room rider store (one socket per team) ---------- */
+{
+  let now = 100000;
+  const store = createMultiRoomStore({ now: () => now });
+  const uids = (rows) => rows.map((r) => r.uid).sort().join(',');
+  const byUid = (rows) => new Map(rows.map((r) => [r.uid, r]));
+  // State from the own-team room, then from a joined-team room: both
+  // land in the same rider set (Raj's fix must show on Miraj's map).
+  store.applyState('team-miraj', [
+    { uid: 'u1', lat: 41.89, lng: 12.51, spd: 5, hdg: 90, acc: 10, ts: 99000 },
+    { uid: 'u2', lat: 41.88, lng: 12.52, spd: null, hdg: null, acc: null, ts: 99000 },
+  ]);
+  check('multi-room: own-room state shows its riders', uids(store.riders()) === 'u1,u2', uids(store.riders()));
+  store.applyState('team-raj', [
+    { uid: 'u3', lat: 41.87, lng: 12.53, spd: 3, hdg: 180, acc: 8, ts: 99000 },
+  ]);
+  check('multi-room: second room state MERGES (does not wipe the first room)',
+    uids(store.riders()) === 'u1,u2,u3', uids(store.riders()));
+  store.applyLoc('team-raj', { uid: 'u4', lat: 41.86, lng: 12.54, spd: 0, hdg: null, acc: 12, ts: 99100 });
+  check('multi-room: loc from the second room adds its rider',
+    uids(store.riders()) === 'u1,u2,u3,u4', uids(store.riders()));
+  // The same rider in both rooms: the fresher fix wins, no duplicate.
+  store.applyLoc('team-miraj', { uid: 'u3', lat: 41.871, lng: 12.531, spd: 4, hdg: 180, acc: 8, ts: 99500 });
+  const afterDup = store.riders();
+  check('multi-room: a rider in two rooms appears once, fresher fix wins',
+    afterDup.length === 4 && byUid(afterDup).get('u3').ts === 99500 && byUid(afterDup).get('u3').lat === 41.871,
+    JSON.stringify(byUid(afterDup).get('u3')));
+  // Leave from ONE room keeps the rider while the other room has them.
+  store.applyLeave('team-raj', 'u3');
+  check('multi-room: leave from one room keeps a rider the other room still reports',
+    uids(store.riders()) === 'u1,u2,u3,u4', uids(store.riders()));
+  store.applyLeave('team-miraj', 'u3');
+  check('multi-room: leave from the last room drops the rider',
+    uids(store.riders()) === 'u1,u2,u4', uids(store.riders()));
+  // A stale loc is ignored outright.
+  store.applyLoc('team-miraj', { uid: 'u9', lat: 41.80, lng: 12.50, ts: now - LIVE_MAX_AGE_MS - 1000 });
+  check('multi-room: stale loc (older than 10 min) is ignored',
+    !uids(store.riders()).split(',').includes('u9'), uids(store.riders()));
+  // An older state snapshot must NOT clobber a fresher loc for the same uid.
+  store.applyLoc('team-miraj', { uid: 'u1', lat: 41.891, lng: 12.511, spd: 6, hdg: 90, acc: 9, ts: 99900 });
+  store.applyState('team-miraj', [
+    { uid: 'u1', lat: 41.89, lng: 12.51, spd: 5, hdg: 90, acc: 10, ts: 99000 },
+    { uid: 'u2', lat: 41.88, lng: 12.52, spd: null, hdg: null, acc: null, ts: 99000 },
+  ]);
+  check('multi-room: older snapshot does not clobber a fresher loc',
+    byUid(store.riders()).get('u1').ts === 99900 && byUid(store.riders()).get('u1').lat === 41.891,
+    JSON.stringify(byUid(store.riders()).get('u1')));
+  // A stale row inside a state snapshot is dropped; the snapshot
+  // replaces ONLY its own room's rows (u4 was in team-raj, now gone).
+  store.applyState('team-raj', [
+    { uid: 'u4', lat: 41.86, lng: 12.54, ts: now - LIVE_MAX_AGE_MS - 1000 },
+    { uid: 'u5', lat: 41.85, lng: 12.55, spd: 2, hdg: 0, acc: 7, ts: 99500 },
+  ]);
+  check('multi-room: stale snapshot row dropped, snapshot replaces only its own room',
+    uids(store.riders()) === 'u1,u2,u5', uids(store.riders()));
+  // Leaving a whole room drops only that room's riders.
+  const afterDrop = store.dropRoom('team-raj');
+  check('multi-room: dropRoom drops only that room\'s riders',
+    uids(afterDrop) === 'u1,u2' && !store.hasRoom('team-raj') && store.roomIds().join(',') === 'team-miraj',
+    uids(afterDrop) + ' / ' + store.roomIds().join(','));
+  // Join-only presence: online, but no marker (no fix yet).
+  store.applyJoin('team-miraj', 'u7');
+  check('multi-room: join records presence without a rider row',
+    store.onlineUids().has('u7') && uids(store.riders()) === 'u1,u2',
+    [...store.onlineUids()].sort().join(','));
+  store.applyLeave('team-miraj', 'u7');
+  check('multi-room: leave clears join-only presence',
+    !store.onlineUids().has('u7'), [...store.onlineUids()].sort().join(','));
+  // An empty state snapshot clears that room (everyone left / went offline).
+  store.applyState('team-miraj', []);
+  check('multi-room: empty state clears the room', store.riders().length === 0 && store.onlineUids().size === 0);
+  // Freshness helper behind the 10-minute rule.
+  check('freshness: now and missing ts are fresh, older than 10 min is stale',
+    isFreshTs(now, now) && isFreshTs(null, now) && isFreshTs(undefined, now)
+    && !isFreshTs(now - LIVE_MAX_AGE_MS - 1, now) && isFreshTs(now - LIVE_MAX_AGE_MS, now),
+    'LIVE_MAX_AGE_MS=' + LIVE_MAX_AGE_MS);
+}
+
+/* ---------- 13. WS + Firestore merge rule (fresher wins) ---------- */
+{
+  const ws = [
+    { uid: 'u1', lat: 41.9, lng: 12.51, updatedAt: 100 },
+    { uid: 'u2', lat: 41.9, lng: 12.52, updatedAt: 100 },
+  ];
+  const fs = [
+    { uid: 'u2', lat: 41.0, lng: 12.0, updatedAt: 90 }, // older: WS wins
+    { uid: 'u3', lat: 41.8, lng: 12.53, updatedAt: 100 }, // Firestore-only: added
+  ];
+  const merged = mergeLiveRiders(ws, fs);
+  check('merge: Firestore-only rider is added, older Firestore row never clobbers a WS fix',
+    merged.length === 3 && merged.find((r) => r.uid === 'u2').lat === 41.9
+    && merged.find((r) => r.uid === 'u3').lat === 41.8,
+    JSON.stringify(merged.map((r) => r.uid + '@' + r.updatedAt)));
+  const merged2 = mergeLiveRiders(ws, [{ uid: 'u1', lat: 41.0, lng: 12.0, updatedAt: 200 }]);
+  check('merge: a strictly fresher Firestore row replaces the WS row',
+    merged2.find((r) => r.uid === 'u1').lat === 41.0 && merged2.length === 2);
+  check('merge: empty / null inputs are safe and inputs are not mutated',
+    mergeLiveRiders(null, null).length === 0 && mergeLiveRiders([], []).length === 0
+    && ws.length === 2 && ws[0].lat === 41.9);
+}
+
+/* ---------- 14. One socket per team: URLs + independent 1 Hz throttle ---------- */
+{
+  FakeWS.reset();
+  const envA = makeSocket({}, { teamId: 'team-miraj' });
+  const envB = makeSocket({}, { teamId: 'team-raj' });
+  await tick();
+  check('multi-socket: each team gets its own room URL',
+    FakeWS.instances.length === 2
+    && FakeWS.instances[0].url === 'wss://live.example.workers.dev/room/team-miraj?token=tok-1'
+    && FakeWS.instances[1].url === 'wss://live.example.workers.dev/room/team-raj?token=tok-1',
+    FakeWS.instances.map((w) => w.url).join(' | '));
+  const wsA = FakeWS.instances[0];
+  const wsB = FakeWS.instances[1];
+  wsA.open(); wsB.open();
+  envA.setNow(10000); envB.setNow(10000);
+  const sentA1 = envA.sock.sendLoc({ lat: 41.89, lng: 12.51, ts: 10000 });
+  const sentB1 = envB.sock.sendLoc({ lat: 41.89, lng: 12.51, ts: 10000 });
+  check('multi-socket: both rooms send the same fix at 1 Hz',
+    sentA1 === true && sentB1 === true && wsA.sent.length === 1 && wsB.sent.length === 1);
+  envA.setNow(10500); envB.setNow(10500);
+  check('multi-socket: both rooms throttle inside 900 ms',
+    envA.sock.sendLoc({ lat: 41.89, lng: 12.52 }) === false
+    && envB.sock.sendLoc({ lat: 41.89, lng: 12.52 }) === false
+    && wsA.sent.length === 1 && wsB.sent.length === 1);
+  envA.setNow(10900); envB.setNow(10900);
+  const sentA2 = envA.sock.sendLoc({ lat: 41.89, lng: 12.52, ts: 10900 });
+  // B sends right after A at the same instant: a shared/global
+  // throttle would drop it — a per-socket throttle lets it through.
+  const sentB2 = envB.sock.sendLoc({ lat: 41.89, lng: 12.52, ts: 10900 });
+  check('multi-socket: throttle is per-socket, not shared across rooms',
+    sentA2 === true && sentB2 === true && wsA.sent.length === 2 && wsB.sent.length === 2);
+  envA.setNow(11000);
+  check('multi-socket: a second send 100 ms later on the same socket is still throttled',
+    envA.sock.sendLoc({ lat: 41.89, lng: 12.53 }) === false && wsA.sent.length === 2);
+  envA.sock.close(); envB.sock.close();
 }
 
 console.log(results.join('\n'));
