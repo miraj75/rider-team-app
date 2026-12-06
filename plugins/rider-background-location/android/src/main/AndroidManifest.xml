@@ -13,10 +13,28 @@
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <application>
+        <!-- Runs in its OWN process (:bg), separate from the app's main
+             (WebView) process. Swiping the app away from recents kills
+             the main process, not this one, so recording keeps going
+             as long as mobile data is on — Google-Maps-like tracking.
+             START_STICKY (see RiderLocationService.onStartCommand) has
+             the OS restart it after an OS kill, and BootReceiver
+             restarts it after a reboot / app update.
+             HONEST LIMIT: a user FORCE-STOP (App info → Force stop)
+             cannot be survived by any app, including Google Maps —
+             Android blocks ALL components until the user reopens the
+             app. The separate process + START_STICKY covers
+             recents-swipe and OS kills, not force-stop.
+             The workflow's manifest-injection step
+             (.github/workflows/build-apk.yml, "Add location permissions
+             to AndroidManifest") only inserts <uses-permission> lines
+             into the APP manifest; it never touches <service>
+             declarations, so this attribute survives the build. -->
         <service
             android:name=".RiderLocationService"
             android:enabled="true"
             android:exported="false"
+            android:process=":bg"
             android:foregroundServiceType="location" />
         <receiver
             android:name=".BootReceiver"
@@ -24,6 +42,13 @@
             android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <!-- Some devices fire this instead of BOOT_COMPLETED. -->
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <!-- App updated (e.g. a new APK installed over the old
+                     one): the OS kills the :bg process and does NOT
+                     restart a START_STICKY service on its own, so
+                     restart it here if Delivery was ON. -->
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
     </application>

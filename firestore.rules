@@ -4,7 +4,10 @@ rules_version = '2';
 //
 // Data model:
 //   usernames/{username}  unique-name claim { uid, username, name }
-//   users/{uid}           profile { username, name, teams: [ownerUid], outgoing }
+//   users/{uid}           profile { username, name, teams: [ownerUid], outgoing, approved }
+//                         approved: false = new account waiting for admin approval;
+//                         a MISSING approved field means approved (pre-feature accounts)
+//   signupRequests/{uid}  { uid, username, displayName, createdAt, status }
 //   teams/{ownerUid}      { ownerUid, ownerUsername, name, members: [uid], requests }
 //   locations/{uid}       latest fix { deliveryOn, sharedWith: [uid] }
 //   tracks/{uid_YYYY-MM-DD}  day track { points, totalKm, sharedWith: [uid] }
@@ -35,11 +38,26 @@ service cloud.firestore {
     function isMe(uid) {
       return signedIn() && request.auth.uid == uid;
     }
+    // Admin (Miraj Uddin @miraj28) — the only account that may approve
+    // or reject new signups. Keep in sync with ADMIN_UID in
+    // public/firebase-api.js.
+    function isAdmin() {
+      return signedIn() && request.auth.uid == '9tQOtcl9TuZ4Job5jiz9V7ZR6tu1';
+    }
+    // A user whose profile is still unapproved (approved == false). A
+    // missing `approved` field means approved (accounts created before
+    // the approval feature), so .get('approved', true) defaults to true.
+    function isPendingUser(uid) {
+      return signedIn() && request.auth.uid == uid
+        && get(/databases/$(database)/documents/users/$(uid)).data.get('approved', true) == false;
+    }
 
     // Username claims are public identifiers by design (anyone joins a
     // team by username, and login resolves username -> uid before the
     // user is signed in), so reads are open. Only the owning account may
-    // create its claim, and claims are never updated or deleted.
+    // create its claim, and claims are never updated. A still-pending
+    // account withdrawing its signup may delete its own claim (see
+    // below); approved accounts' claims are permanent.
     // NOTE (fix 2026-12-05): read used to require signedIn(), so the
     // very first signup/login step — checking the username before any
     // Auth account exists — failed with "Missing or insufficient
@@ -49,7 +67,13 @@ service cloud.firestore {
       allow create: if signedIn()
         && request.resource.data.uid == request.auth.uid
         && request.resource.data.username == username;
-      allow update, delete: if false;
+      allow update: if false;
+      // A still-pending account withdrawing its signup may delete its
+      // own claim (so the username can be used again); approved
+      // accounts' claims are permanent.
+      allow delete: if signedIn()
+        && resource.data.uid == request.auth.uid
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('approved', true) == false;
     }
 
     // Profiles: any signed-in user may read a name (needed for team lists);
@@ -65,13 +89,40 @@ service cloud.firestore {
     // change the username either. There is no API or UI that edits it.
     match /users/{uid} {
       allow read: if signedIn();
-      allow create: if isMe(uid);
+      // New profiles are created UNAPPROVED (approved must be false);
+      // the admin approves them later via update. The admin never
+      // creates user docs from the client.
+      allow create: if isMe(uid) && request.resource.data.approved == false;
       allow update: if (isMe(uid)
-          && request.resource.data.username == resource.data.username)
+          && request.resource.data.username == resource.data.username
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['approved']))
+        // Admin approval: only the admin may set approved=true, and
+        // only that field — nobody (not even the admin) may set it false.
+        || (isAdmin()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['approved'])
+          && request.resource.data.approved == true)
         || (signedIn()
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['teams', 'outgoing'])
           && exists(/databases/$(database)/documents/teams/$(request.auth.uid)));
-      allow delete: if false;
+      // A still-pending account may withdraw its own signup entirely
+      // (cancel flow); approved accounts can never be deleted.
+      allow delete: if isMe(uid) && resource.data.get('approved', true) == false;
+    }
+
+    // Signup approval requests: created by the requester when their
+    // profile is created (status pending); readable by the requester
+    // and the admin; decided (approved/rejected) by the admin only;
+    // deletable by the requester while still pending (cancel flow).
+    match /signupRequests/{uid} {
+      allow read: if isMe(uid) || isAdmin();
+      allow create: if isMe(uid)
+        && request.resource.data.uid == uid
+        && request.resource.data.status == 'pending';
+      allow update: if isAdmin()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'decidedAt'])
+        && resource.data.status == 'pending'
+        && request.resource.data.status in ['approved', 'rejected'];
+      allow delete: if isMe(uid) && resource.data.status == 'pending';
     }
 
     // Teams: any signed-in user may read a team (needed to send a join
@@ -92,12 +143,26 @@ service cloud.firestore {
           && request.resource.data.requests.size() == resource.data.requests.size() + 1
           && request.resource.data.requests[resource.data.requests.size()].fromUid == request.auth.uid
           && request.resource.data.requests[resource.data.requests.size()].status == 'pending')
+        // Withdraw a join request I sent: remove exactly ONE entry
+        // from `requests`, adding or changing nothing else. The API
+        // only ever removes the caller's own pending request
+        // (fromUid == request.auth.uid); the rules language cannot
+        // iterate a list of maps to bind the removed element to the
+        // caller, so this branch guarantees the shape of the change
+        // — exactly one unmodified removal — and the API guarantees
+        // whose request it is.
+        || (signedIn()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['requests'])
+          && request.resource.data.requests.size() == resource.data.requests.size() - 1
+          && request.resource.data.requests.toSet().difference(resource.data.requests.toSet()).size() == 0)
         || (signedIn()
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['members'])
           && request.resource.data.members.size() == resource.data.members.size() - 1
           && request.auth.uid in resource.data.members
           && !(request.auth.uid in request.resource.data.members));
-      allow delete: if false;
+      // A still-pending account withdrawing its signup may delete its
+      // own (empty) team doc; approved teams are never deleted.
+      allow delete: if isPendingUser(ownerUid);
     }
 
     // Live locations: owner, or a teammate listed in sharedWith.
@@ -135,7 +200,9 @@ service cloud.firestore {
       allow update: if isMe(uid)
         || (signedIn()
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['items']));
-      allow delete: if false;
+      // A still-pending account withdrawing its signup may delete its
+      // own (empty) notifications doc; approved accounts' docs stay.
+      allow delete: if isPendingUser(uid);
     }
   }
 }
