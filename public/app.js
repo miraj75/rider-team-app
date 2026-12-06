@@ -1400,12 +1400,26 @@ async function startBackgroundService(opts) {
   }
 }
 
+/** True only inside the installed APK's WebView (Capacitor bridge present).
+ * Plain web / browser / home-screen shortcut has no window.Capacitor, so
+ * the native background service cannot exist there — this is the line
+ * that tells the rider (and a screenshot) which one they opened. */
+function isNativeApp() {
+  try {
+    return typeof window !== 'undefined' && !!window.Capacitor
+      && typeof window.Capacitor.isNativePlatform === 'function'
+      && window.Capacitor.isNativePlatform();
+  } catch (e) { return false; }
+}
+
 /** Refresh the Profile-tab background status line from the native
  * service's live state (isRunning reports the service object alive
  * right now; on older APKs it also counted a merely-persisted start).
  * Never throws — the status line is diagnostic, not critical path. */
 async function refreshBgStatus() {
   const el = $('bgStatus');
+  const pl = $('platformStatus');
+  if (pl) pl.textContent = isNativeApp() ? 'প্ল্যাটফর্ম: নেটিভ অ্যাপ (APK)' : 'প্ল্যাটফর্ম: ওয়েব (ব্রাউজার)';
   if (!el) return;
   try {
     const st = await bgCall('isRunning');
@@ -1494,10 +1508,21 @@ $('deliveryToggle').onclick = async () => {
   startEngine();
 };
 
-$('batterySaver').addEventListener('change', (e) => {
-  S.batterySaver = e.target.checked;
-  startEngine();
+/* Battery saver is a radio choice (অন / অফ) so the state is obvious at a
+ * glance — the selected pill is filled, the other is just an outline. */
+function syncSaverRadios() {
+  document.querySelectorAll('.saver-opt').forEach((el) => {
+    el.classList.toggle('selected', el.dataset.saverOpt === (S.batterySaver ? 'on' : 'off'));
+  });
+}
+document.querySelectorAll('input[name="batterySaverMode"]').forEach((r) => {
+  r.addEventListener('change', (e) => {
+    S.batterySaver = e.target.value === 'on';
+    syncSaverRadios();
+    startEngine();
+  });
 });
+syncSaverRadios();
 
 let geoWatchId = null;
 function startGeoWatch(force) {
