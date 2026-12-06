@@ -122,7 +122,13 @@ public class LiveSocket {
     public Map<String, JSONObject> getLatestTeammates() {
         Map<String, JSONObject> copy = new HashMap<>();
         for (Map.Entry<String, JSONObject> e : latestTeammates.entrySet()) {
-            copy.put(e.getKey(), new JSONObject(e.getValue().toString()));
+            try {
+                copy.put(e.getKey(), new JSONObject(e.getValue().toString()));
+            } catch (Exception ex) {
+                // toString() output of a JSONObject always re-parses; if it
+                // ever does not, keep the stored object rather than failing.
+                copy.put(e.getKey(), e.getValue());
+            }
         }
         return copy;
     }
