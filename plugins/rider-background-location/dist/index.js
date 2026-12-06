@@ -6,15 +6,15 @@
  * no native side, so the no-op web implementation below is used and the
  * app keeps working in foreground-only mode with zero errors.
  *
- * Live GPS (v6): start() accepts optional { wsUrl, teamId } — when both
- * are given, the native service sends fixes over a WebSocket to the
- * team's Durable Object room (~1 Hz) and uses Firestore only for
- * batched route history. Without them the service keeps the original
- * Firestore live path. getLiveStatus() reports the socket state +
- * queued route points + latest teammate positions; refreshLiveToken()
- * pushes a fresh Firebase ID token into a running socket; room
- * broadcasts arrive as events ('liveLocation', 'liveState', 'liveJoin',
- * 'liveLeave', 'liveError') via addListener().
+ * Live GPS (v6, multi-room Dec 2026): start() accepts optional { wsUrl, teamIds } —
+ * when both are given, the native service sends fixes over one WebSocket per team room
+ * (own team + joined teams, ~1 Hz each) and uses Firestore only for batched route
+ * history. teamId (singular, own team) stays as a fallback for older callers. Without
+ * them the service keeps the original Firestore live path. getLiveStatus() reports the
+ * socket state + queued route points + latest teammate positions; refreshLiveToken()
+ * pushes a fresh Firebase ID token into a running socket; room broadcasts arrive as
+ * events ('liveLocation', 'liveState', 'liveJoin', 'liveLeave', 'liveError') via
+ * addListener().
  *
  * NOTE: the hosted web app (public/app.js) does its own registerPlugin
  * call with an inline copy of this web fallback, because it has no
