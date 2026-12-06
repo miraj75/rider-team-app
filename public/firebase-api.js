@@ -531,13 +531,17 @@ export function createRiderApi(store, opts = {}) {
       fromUid: user.uid, fromUsername: user.username, status: 'pending', ts: Date.now(),
     }];
     await db.set('teams', claim.uid, { requests }, { merge: true });
-    const outgoing = (user.outgoing || []).filter((o) => o.to !== target);
-    outgoing.push({ to: target, toName: claim.name, status: 'pending', ts: Date.now() });
-    await db.set('users', user.uid, { outgoing }, { merge: true });
-    await pushNotif(claim.uid, {
+    // Keep the exact notification entry that was just sent, inside my
+    // outgoing record — cancelJoinRequest needs it to arrayRemove the
+    // notification from the owner's doc without reading that doc
+    // (which the rules forbid for anyone but the owner).
+    const notifRes = await pushNotif(claim.uid, {
       type: 'join_request', from: user.username,
       text: user.name + ' (@' + user.username + ') আপনার টিমে যোগ দিতে চায়।',
     });
+    const outgoing = (user.outgoing || []).filter((o) => o.to !== target);
+    outgoing.push({ to: target, toName: claim.name, status: 'pending', ts: Date.now(), notif: notifRes.items[0] });
+    await db.set('users', user.uid, { outgoing }, { merge: true });
     return { ok: true, message: 'অনুরোধ পাঠানো হয়েছে। অনুমোদনের অপেক্ষায় আছে।' };
   }
 
@@ -567,6 +571,36 @@ export function createRiderApi(store, opts = {}) {
       });
     }
     return { ok: true, approved: approve };
+  }
+
+  /* Withdraw a join request I sent (outgoing). Only my OWN pending
+   * request can be cancelled: the lookup matches fromUid == my uid,
+   * so another rider's request can never be removed through this
+   * function. Cancelling a request that does not exist (already
+   * decided, already withdrawn, or never sent) is a clear 404.
+   * Cleans up the owner's pending list, my outgoing list, and —
+   * best-effort — the join_request notification in the owner's doc
+   * (arrayRemove with the exact entry stored when the request was
+   * sent; entries sent before that was stored simply skip this). */
+  async function cancelJoinRequest(ownerUsername) {
+    const user = await requireMe();
+    const owner = (ownerUsername || '').trim().toLowerCase();
+    if (!owner) throw err('ইউজারনেম দিন।', 400);
+    if (owner === user.username) throw err('নিজের টিমের অনুরোধ বাতিল করা যায় না।', 400);
+    const claim = await db.get('usernames', owner);
+    const team = claim ? await db.get('teams', claim.uid) : null;
+    if (!team) throw err('টিম পাওয়া যায়নি।', 404);
+    const req = (team.requests || []).find((r) => r.fromUid === user.uid && r.status === 'pending');
+    if (!req) throw err('এই অনুরোধটি অপেক্ষমাণ নেই।', 404);
+    const requests = (team.requests || []).filter((r) => r !== req);
+    await db.set('teams', claim.uid, { requests }, { merge: true });
+    const outEntry = (user.outgoing || []).find((o) => o.to === owner && o.status === 'pending');
+    const outgoing = (user.outgoing || []).filter((o) => !(o.to === owner && o.status === 'pending'));
+    await db.set('users', user.uid, { outgoing }, { merge: true });
+    if (outEntry && outEntry.notif && typeof db.removeFromArray === 'function') {
+      try { await db.removeFromArray('notifications', claim.uid, 'items', outEntry.notif); } catch (e) { /* best-effort */ }
+    }
+    return { ok: true, message: 'অনুরোধ বাতিল করা হয়েছে।' };
   }
 
   /* ================= location ================= */
@@ -658,6 +692,52 @@ export function createRiderApi(store, opts = {}) {
     return { ok: true, appended, todayKm: track.totalKm, nearby };
   }
 
+  /* ================= route-history batch append =================
+   * The WS live path sends fixes at 1 Hz, but the route history must
+   * not become one Firestore write per second: the web client buffers
+   * fixes locally (public/track-batch.js) and flushes them here in
+   * batches — one db.set per flush. The SAME >=10 m / >=45 s gate as
+   * updateLocation() is applied per point, in arrival order, so a
+   * batch append records exactly what the per-fix path would have
+   * recorded (minus the extra writes). Invalid points are skipped;
+   * totalKm only grows by accepted legs. */
+
+  async function appendTrackPoints(points, opts) {
+    const user = await requireMe();
+    const date = (opts && opts.date) || todayStr();
+    const sharedWith = [...await myTeamUids(user)];
+    const trackId = user.uid + '_' + date;
+    let track = await db.get('tracks', trackId);
+    if (!track) track = { uid: user.uid, username: user.username, date, points: [], totalKm: 0, sharedWith };
+    let last = track.points[track.points.length - 1] || null;
+    let appended = 0;
+    for (const p of Array.isArray(points) ? points : []) {
+      if (!p) continue;
+      const lat = Number(p.lat), lng = Number(p.lng);
+      if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) continue;
+      const ts = Number.isFinite(Number(p.ts)) ? Number(p.ts) : Date.now();
+      const speed = Number.isFinite(Number(p.speed)) ? Number(p.speed) : null;
+      if (!last) {
+        track.points.push({ lat, lng, ts, speed });
+        last = track.points[track.points.length - 1];
+        appended++;
+        continue;
+      }
+      const movedKm = haversineKm(last.lat, last.lng, lat, lng);
+      if (movedKm * 1000 >= TRACK_MIN_DIST_M || ts - last.ts >= TRACK_MIN_TIME_MS) {
+        track.totalKm += movedKm;
+        track.points.push({ lat, lng, ts, speed });
+        last = track.points[track.points.length - 1];
+        appended++;
+      }
+    }
+    if (appended) {
+      track.sharedWith = sharedWith;
+      await db.set('tracks', trackId, track);
+    }
+    return { ok: true, appended, todayKm: track.totalKm };
+  }
+
   async function getLiveTeam() {
     const user = await requireMe();
     const now = Date.now();
@@ -743,8 +823,8 @@ export function createRiderApi(store, opts = {}) {
     hasProfile, getGooglePrefill, checkUsername, completeGoogleProfile,
     signInWithGoogleCredential, signInWithGoogleRedirect, handleGoogleRedirect,
     getTeamState, renameTeam, removeMember, leaveTeam,
-    requestJoinByUsername, respondToRequest,
-    updateLocation, getLiveTeam, getHistory,
+    requestJoinByUsername, respondToRequest, cancelJoinRequest,
+    updateLocation, appendTrackPoints, getLiveTeam, getHistory,
     getNotifications, markNotificationsRead,
     // Road lookup for the client-side proximity toast (same Nominatim
     // geocoder the server path uses; null when no geocoder was injected).

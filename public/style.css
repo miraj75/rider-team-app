@@ -140,6 +140,12 @@ input, select { width: 100%; padding: .7rem .8rem; border: 1px solid var(--borde
 .saver-row { display: flex; gap: .4rem; align-items: center; font-size: .9rem; }
 .saver-row input { width: auto; }
 .rider-marker { background: transparent; border: none; cursor: pointer; }
+/* Green presence dot on a rider's name pill while the WS room reports
+ * them online (light theme, same green as the avatar online dot). */
+.rider-marker .presence-dot { position: absolute; top: -4px; right: -4px; width: 11px; height: 11px; border-radius: 50%; background: #22c55e; border: 2px solid #fff; box-shadow: 0 1px 4px rgba(0,0,0,.35); }
+/* Live-path badge in the radius pill: Firestore (grey) vs WS (green). */
+.live-mode-badge { background: #eef2f8; color: #5f6368; border-radius: 999px; padding: .35rem .65rem; font-weight: 700; font-size: .8rem; flex-shrink: 0; white-space: nowrap; }
+.live-mode-badge.ws { background: #e6f4ea; color: #137333; }
 .route-arrow { color: #fff; font-size: 11px; text-shadow: 0 0 3px rgba(11, 95, 255, .95), 0 0 2px rgba(11, 95, 255, .9); }
 .route-arrow div { line-height: 1; }
 

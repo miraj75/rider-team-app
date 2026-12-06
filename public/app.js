@@ -11,6 +11,9 @@ import { createFirebaseStore } from './firebase-adapter.js';
 import { createRiderApi, createNominatimGeocoder, formatNearbyAlert, proximityNotifId } from './firebase-api.js';
 import { chooseRouteGeometry, createStyleGuard, ensureRouteLayersOn, setRouteDataOn } from './route-page.js';
 import { BG_ENSURE_INTERVAL_MS, backgroundStatusText, shouldEnsureBackground } from './bg-health.js';
+import { LIVE_WS_URL } from './live-config.js';
+import { MarkerGlider, chooseLivePath, connect as connectLiveSocket } from './live-socket.js';
+import { createTrackBatcher } from './track-batch.js';
 
 const API = createRiderApi(createFirebaseStore(), { geocode: createNominatimGeocoder() });
 'use strict';
@@ -55,6 +58,12 @@ const S = {
   _dotAdded: false,
   _lnPlugin: null,      // @capacitor/local-notifications plugin (Android only)
   _sysNotifAt: null,    // Map uid -> ts of last system notification (sound once per 5 min)
+  _liveSocket: null,    // Cloudflare DO live socket (null when WS path is off/down)
+  _liveOnline: null,    // Set of uids the WS room reports online (null = WS not in use)
+  _gliders: {},         // username -> MarkerGlider (smooth marker animation)
+  _myGlider: null,      // MarkerGlider for my own blue dot
+  _gliderRaf: null,     // requestAnimationFrame id for the glider loop
+  _trackBatcher: null,  // route-history batcher (WS path only; see track-batch.js)
 };
 
 const $ = (id) => document.getElementById(id);
@@ -502,6 +511,8 @@ function enterApp() {
   }, 100);
   const today = new Date();
   $('historyDate').value = today.toISOString().slice(0, 10);
+  ensureTrackBatcher(); // route-history batching (WS path only)
+  updateLiveModeBadge(); // 'লাইভ: Firestore' until the WS path is enabled
   loadTeam();
   loadNotifs();
   refreshLive();
@@ -527,6 +538,7 @@ async function restoreBackgroundService() {
       S.deliveryOn = true;
       setDeliveryUI(true);
       startEngine();
+      ensureLiveSocket(); // Delivery was ON — rejoin the WS room too
       // Quiet: app launch must never pop permission/Settings screens —
       // the manual Delivery-ON flow owns those prompts.
       startBackgroundService({ quiet: true });
@@ -760,7 +772,11 @@ function ensureMyDotMarker(map) {
     el.innerHTML = '<span class="my-dot-glow"></span><span class="my-dot-core"></span>';
     S.myDotMarker = new window.maplibregl.Marker({ element: el, anchor: 'center' });
   }
-  S.myDotMarker.setLngLat([bp.lng, bp.lat]);
+  // The dot glides (MarkerGlider) when a glide is in progress, so it
+  // never jumps between 1 Hz fixes; otherwise it sits on bestPos.
+  const glidePos = S._myGlider ? S._myGlider.positionAt(Date.now()) : null;
+  const dotPos = glidePos || bp;
+  S.myDotMarker.setLngLat([dotPos.lng, dotPos.lat]);
   if (!S._dotAdded) { S.myDotMarker.addTo(map); S._dotAdded = true; }
 }
 function ensureHistoryOverlays(map) {
@@ -952,9 +968,19 @@ $('gpsRetryBtn').onclick = async () => {
   toast('অবস্থানের অনুমতি চাওয়া হচ্ছে…');
 };
 
-/* Name pill shown on the map for one rider (HTML marker content). */
+/* Marker map key: username normally; a WS rider whose name has not
+ * been enriched from Firestore yet has no username, so the uid stands
+ * in (two such riders must never share one marker). */
+function markerKey(r) {
+  return (r && r.username) ? r.username : ('uid:' + (r ? r.uid : ''));
+}
+
+/* Name pill shown on the map for one rider (HTML marker content).
+ * While the WS path is live, a green presence dot marks riders the
+ * room reports online right now. */
 function riderMarkerHtml(r) {
-  return '<div style="background:' + (r.isMe ? '#0b5fff' : '#0a8a3f') + ';color:#fff;border-radius:999px;padding:4px 8px;font-size:12px;font-weight:700;white-space:nowrap;border:2px solid #fff;box-shadow:0 1px 6px rgba(0,0,0,.4)">' + escapeHtml(r.name) + '</div>';
+  const dot = isRiderWsOnline(r) ? '<span class="presence-dot" title="অনলাইন"></span>' : '';
+  return '<div style="position:relative;background:' + (r.isMe ? '#0b5fff' : '#0a8a3f') + ';color:#fff;border-radius:999px;padding:4px 8px;font-size:12px;font-weight:700;white-space:nowrap;border:2px solid #fff;box-shadow:0 1px 6px rgba(0,0,0,.4)">' + dot + escapeHtml(r.name) + '</div>';
 }
 
 function renderRiders() {
@@ -964,18 +990,24 @@ function renderRiders() {
   // own blue dot / geofence refresh.
   if (S.map) {
     // Remove markers for riders no longer live
-    const liveNames = new Set(S.riders.map((r) => r.username));
+    const liveKeys = new Set(S.riders.map((r) => markerKey(r)));
     for (const u of Object.keys(S.markers)) {
-      if (!liveNames.has(u)) { S.markers[u].remove(); delete S.markers[u]; }
+      if (!liveKeys.has(u)) { S.markers[u].remove(); delete S.markers[u]; }
     }
     for (const r of S.riders) {
       // My own name marker follows my live GPS fix, not the last server
       // position — the server doc can be minutes stale after I move, which
       // left the name sitting at the old place while the blue dot moved.
       const pos = (r.isMe && S.myPos) ? [S.myPos.lat, S.myPos.lng] : [r.lat, r.lng];
-      if (S.markers[r.username]) {
-        S.markers[r.username].setLngLat([pos[1], pos[0]]);
-        S.markers[r.username].getElement().innerHTML = riderMarkerHtml(r);
+      // Smooth animation: the marker GLIDES toward the new fix over
+      // 1 s (MarkerGlider) instead of jumping. The rAF loop moves it;
+      // without requestAnimationFrame it is placed directly.
+      const glider = gliderFor(markerKey(r), { lat: pos[0], lng: pos[1] });
+      if (S.markers[markerKey(r)]) {
+        if (typeof requestAnimationFrame !== 'function') {
+          S.markers[markerKey(r)].setLngLat([pos[1], pos[0]]);
+        }
+        S.markers[markerKey(r)].getElement().innerHTML = riderMarkerHtml(r);
       } else {
         const el = document.createElement('div');
         el.className = 'rider-marker';
@@ -983,9 +1015,13 @@ function renderRiders() {
         const marker = new window.maplibregl.Marker({ element: el, anchor: 'center' })
           .setLngLat([pos[1], pos[0]]).addTo(S.map);
         marker.getElement().addEventListener('click', () => openRiderCard(r));
-        S.markers[r.username] = marker;
+        S.markers[markerKey(r)] = marker;
+        // A fresh marker starts exactly on its fix (glider initialised
+        // to the same position above), so the first frame never jumps.
+        void glider;
       }
     }
+    startGliderLoop();
     // My blue dot + radius circle follow live GPS (GeoJSON overlays).
     ensureLiveOverlays(S.map);
     refreshMyDot(S.map);
@@ -1018,12 +1054,195 @@ function setAvatar(el, name) {
   el.style.background = avatarColor(name);
 }
 
+/* ---------- Cloudflare Durable Objects live socket (WS path) ----------
+ * Disabled by default: LIVE_WS_URL is '' in live-config.js, so the app
+ * runs exactly as before on Firestore. When the Worker exists, one
+ * line in live-config.js enables the WS path — and ONLY while the
+ * socket is actually connected (chooseLivePath). If the socket is
+ * down, unreachable, or the URL is empty, every send/receive falls
+ * back to the Firestore live path (refreshLive / sendLocation)
+ * unchanged — Cloudflare being down never breaks live tracking.
+ * Presence: the room's state/join/leave feed S._liveOnline (uids);
+ * markers get a green presence dot while WS-live (see
+ * riderMarkerHtml), and the Team tab's online avatar dot already
+ * follows S.riders, which the WS handlers keep populated. */
+function liveWsEnabled() {
+  return typeof LIVE_WS_URL === 'string' && LIVE_WS_URL.length > 0;
+}
+function liveMode() {
+  return chooseLivePath({ wsUrl: LIVE_WS_URL, socketConnected: !!(S._liveSocket && S._liveSocket.isConnected()) });
+}
+function updateLiveModeBadge() {
+  const el = $('liveModeBadge');
+  if (!el) return;
+  const m = liveMode();
+  el.textContent = m === 'ws' ? '⚡ লাইভ: WS' : 'লাইভ: Firestore';
+  el.classList.toggle('ws', m === 'ws');
+}
+function isRiderWsOnline(r) {
+  return !!(S._liveOnline && r && r.uid && S._liveOnline.has(r.uid));
+}
+function ensureTrackBatcher() {
+  if (S._trackBatcher) return S._trackBatcher;
+  S._trackBatcher = createTrackBatcher({
+    onFlush: async (points) => {
+      try { await API.appendTrackPoints(points); } catch (e) { console.warn('track batch flush failed', e); }
+    },
+  });
+  return S._trackBatcher;
+}
+
+/* Smooth marker animation: every marker glides toward its latest fix
+ * over 1 s (the 1 Hz fix gap) instead of jumping. The rAF loop only
+ * moves MARKERS — it never touches the camera, so it cannot fight
+ * follow-mode or a manual pan. When requestAnimationFrame is
+ * unavailable, renderRiders sets positions directly (fallback in
+ * renderRiders). */
+function gliderFor(username, pos) {
+  let g = S._gliders[username];
+  if (!g) { g = new MarkerGlider(1000); S._gliders[username] = g; }
+  g.setTarget(pos, Date.now());
+  return g;
+}
+function startGliderLoop() {
+  if (S._gliderRaf != null || typeof requestAnimationFrame !== 'function') return;
+  const frame = () => {
+    applyGliderPositions(Date.now());
+    S._gliderRaf = requestAnimationFrame(frame);
+  };
+  S._gliderRaf = requestAnimationFrame(frame);
+}
+function applyGliderPositions(now) {
+  if (!S.map) return;
+  for (const r of S.riders) {
+    const g = S._gliders[markerKey(r)];
+    const m = S.markers[markerKey(r)];
+    if (!g || !m) continue;
+    const p = g.positionAt(now);
+    if (p) { try { m.setLngLat([p.lng, p.lat]); } catch (e) { /* marker gone */ } }
+  }
+  if (S._myGlider && S.myDotMarker) {
+    const p = S._myGlider.positionAt(now);
+    if (p) { try { S.myDotMarker.setLngLat([p.lng, p.lat]); } catch (e) { /* dot gone */ } }
+  }
+}
+
+function handleLiveState(riders) {
+  S._liveOnline = new Set((riders || []).map((r) => r.uid));
+  const byUid = new Map(S.riders.map((r) => [r.uid, r]));
+  S.riders = (riders || []).map((sr) => {
+    const prev = byUid.get(sr.uid);
+    return {
+      uid: sr.uid, username: prev ? prev.username : '',
+      name: prev ? prev.name : 'রাইডার',
+      lat: sr.lat, lng: sr.lng,
+      accuracy: sr.acc != null ? sr.acc : null,
+      speed: sr.spd != null ? sr.spd : null,
+      heading: sr.hdg != null ? sr.hdg : null,
+      updatedAt: sr.ts || Date.now(),
+      isMe: S.user ? sr.uid === S.user.uid : false,
+      todayKm: prev ? prev.todayKm : 0,
+    };
+  });
+  renderRiders();
+  updateLiveModeBadge();
+}
+
+function handleLiveLoc(fix) {
+  if (!fix || !fix.uid) return;
+  const prev = S.riders.find((r) => r.uid === fix.uid);
+  if (prev) {
+    prev.lat = fix.lat; prev.lng = fix.lng;
+    prev.speed = fix.spd != null ? fix.spd : null;
+    prev.heading = fix.hdg != null ? fix.hdg : null;
+    prev.accuracy = fix.acc != null ? fix.acc : null;
+    prev.updatedAt = fix.ts || Date.now();
+  } else {
+    // A rider the Firestore cache does not know yet (joined after the
+    // last refreshLive): show them with a placeholder name; the next
+    // refreshLive enriches the name/username from the team.
+    S.riders.push({
+      uid: fix.uid, username: '', name: 'রাইডার',
+      lat: fix.lat, lng: fix.lng,
+      accuracy: fix.acc != null ? fix.acc : null,
+      speed: fix.spd != null ? fix.spd : null,
+      heading: fix.hdg != null ? fix.hdg : null,
+      updatedAt: fix.ts || Date.now(),
+      isMe: S.user ? fix.uid === S.user.uid : false,
+      todayKm: 0,
+    });
+  }
+  if (!S._liveOnline) S._liveOnline = new Set();
+  S._liveOnline.add(fix.uid);
+  renderRiders();
+  // Proximity alert on the WS path (no server nearby list here):
+  // same radius + 5-minute key as the refreshLive path.
+  if (!S.user || fix.uid === S.user.uid || !S.myPos) return;
+  const mate = S.riders.find((r) => r.uid === fix.uid);
+  if (!mate) return;
+  const dM = haversineKm(S.myPos, mate) * 1000;
+  if (dM <= S.radiusM) {
+    const key = (mate.username || mate.uid) + ':' + Math.floor(Date.now() / 300000);
+    if (S.lastAlertKey !== key) {
+      S.lastAlertKey = key;
+      fireProximityAlert(mate, Math.round(dM));
+    }
+  }
+}
+
+/** Connect the WS room (own team) when Delivery is ON and the WS path
+ * is configured. Returns true when a socket object exists; a failed
+ * connect is NOT an error for the app — the socket retries with
+ * backoff internally and Firestore carries live tracking meanwhile.
+ * Never stacks a second socket while one is connecting/backing off. */
+function ensureLiveSocket() {
+  if (!liveWsEnabled() || !S.user || !S.deliveryOn) return false;
+  if (S._liveSocket) return true;
+  try {
+    S._liveSocket = connectLiveSocket(LIVE_WS_URL, async () => {
+      const t = (typeof API.getAuthTokens === 'function') ? await API.getAuthTokens() : null;
+      return t ? t.idToken : null;
+    }, {
+      onState: (riders) => handleLiveState(riders),
+      onLoc: (fix) => handleLiveLoc(fix),
+      onJoin: (uid) => {
+        if (!S._liveOnline) S._liveOnline = new Set();
+        S._liveOnline.add(uid);
+        updateLiveModeBadge();
+      },
+      onLeave: (uid) => {
+        if (S._liveOnline) S._liveOnline.delete(uid);
+        S.riders = S.riders.filter((r) => r.uid !== uid);
+        renderRiders();
+        updateLiveModeBadge();
+      },
+      onStatus: () => updateLiveModeBadge(),
+    }, { teamId: S.user.uid });
+    return true;
+  } catch (e) {
+    console.warn('live socket connect failed', e);
+    S._liveSocket = null;
+    return false;
+  }
+}
+function closeLiveSocket() {
+  try { if (S._liveSocket) S._liveSocket.close(); } catch (e) { /* ignore */ }
+  S._liveSocket = null;
+  S._liveOnline = null;
+  updateLiveModeBadge();
+}
+
 /* ---------- live refresh ---------- */
 async function refreshLive() {
   if (!S.user) return;
   try {
     const data = await api('/api/location', { action: 'getliveteam' });
-    S.riders = data.riders || [];
+    // WS path owns rider positions while it is connected — a Firestore
+    // poll must never clobber a fresher WS fix with a stale doc read.
+    // Firestore still supplies the server copy of MY location, today's
+    // km, pending count and badges on both paths.
+    const wsLive = liveMode() === 'ws';
+    if (!wsLive) S.riders = data.riders || [];
     // Server copy of MY location (the native background service's GPS
     // fixes): if the WebView GPS has not delivered a fix, the dot and
     // geofence use this real position instead of staying blank. This is
@@ -1048,17 +1267,19 @@ async function refreshLive() {
     // approval went through) — my stored location's sharedWith list is
     // stale for them, so re-share my position right now instead of
     // waiting up to 5 minutes for the next stationary update.
-    const mates = new Set(S.riders.filter((r) => !r.isMe).map((r) => r.username));
+    // (Firestore path only: on the WS path the room membership is live.)
+    const mates = wsLive ? (S._seenMates || new Set()) : new Set(S.riders.filter((r) => !r.isMe).map((r) => r.username));
     const gained = [...mates].some((u) => !(S._seenMates || (S._seenMates = new Set())).has(u));
-    S._seenMates = mates;
+    if (!wsLive) S._seenMates = mates;
     if (gained && S.myPos && S.deliveryOn) sendLocation(S.myPos, true);
-    renderRiders();
+    if (!wsLive) renderRiders();
     const me = S.riders.find((r) => r.isMe);
     $('profileKm').textContent = me ? fmtKm(me.todayKm) : '০ কি.মি.';
     updateBadges(data.pendingCount || 0);
     // Proximity toast from server-computed nearby list is delivered via notifs;
     // also toast immediately when a teammate is inside the radius right now.
-    if (S.myPos) {
+    // (Firestore path only: the WS path alerts from handleLiveLoc.)
+    if (!wsLive && S.myPos) {
       for (const r of S.riders) {
         if (r.isMe) continue;
         const dM = haversineKm(S.myPos, r) * 1000;
@@ -1105,6 +1326,8 @@ function bgPlugin() {
           requestBackgroundLocation: async () => ({ granted: false }),
           openBatteryOptimizationSettings: async () => ({}),
           openAppSettings: async () => ({}),
+          refreshLiveToken: async () => ({}),
+          getLiveStatus: async () => ({ running: false, liveConfigured: false, liveConnected: false, queuedPoints: 0, teammates: [] }),
         }),
       });
     } catch (e) { return null; }
@@ -1159,6 +1382,9 @@ async function startBackgroundService(opts) {
       uid: tokens.uid, username: S.user.username,
       idToken: tokens.idToken, refreshToken: tokens.refreshToken,
       apiKey: firebaseConfig.apiKey, alertRadius: S.radiusM,
+      // Native WS live path (Cloudflare DO room): both-or-neither.
+      // Empty LIVE_WS_URL = WS disabled -> native keeps Firestore live.
+      ...(LIVE_WS_URL ? { wsUrl: LIVE_WS_URL, teamId: S.user.uid } : {}),
     });
     if (res && res.started) {
       S._bgEverStarted = true;
@@ -1251,11 +1477,17 @@ $('deliveryToggle').onclick = async () => {
   if (S.deliveryOn) {
     toast('ডেলিভারি চালু — আপনার অবস্থান টিমের সাথে শেয়ার হচ্ছে।');
     requestNotifPermission(); // fire and forget — a denial only means toasts
+    ensureLiveSocket(); // WS path when configured; Firestore otherwise
     if (S.myPos) sendLocation(S.myPos, true);
     startBackgroundService(); // fire and forget; foreground works even if this fails
   } else {
     toast('ডেলিভারি বন্ধ — আপনার অবস্থান আর শেয়ার হচ্ছে না।');
     stopBackgroundService(); // fire and forget
+    // Flush any buffered route points, then drop the WS room — the
+    // final delivery-off update below goes via Firestore on purpose
+    // (force: the server must learn delivery is off even if WS is up).
+    if (S._trackBatcher) S._trackBatcher.flush();
+    closeLiveSocket();
     if (S.myPos) sendLocation(S.myPos, true); // one final update so server knows delivery is off
     refreshLive();
   }
@@ -1284,6 +1516,11 @@ function startGeoWatch(force) {
       };
       const moved = !S.myPos || haversineKm(S.myPos, p) * 1000 >= 5;
       acceptFix(p);
+      // Own blue dot glides between fixes (MarkerGlider, 1 s) — the
+      // rAF loop moves it; refreshMyDot below places it on the glide.
+      if (!S._myGlider) S._myGlider = new MarkerGlider(1000);
+      S._myGlider.setTarget({ lat: p.lat, lng: p.lng }, Date.now());
+      startGliderLoop();
       if (!S.map) return;
       // Move the blue dot FIRST, directly — it must not depend on the
       // rider-list render below (which can throw on a bad rider row).
@@ -1298,6 +1535,10 @@ function startGeoWatch(force) {
       } catch (e) { console.warn('follow easeTo failed', e); }
       try { renderRiders(); } catch (e) { console.warn('renderRiders failed', e); }
       if (moved) maybeSendLocation();
+      // WS live path: while moving, send at 1 Hz (throttled inside
+      // sendLoc) — the engine's 5–45 s Firestore cadence must not slow
+      // live positions down to one fix per 45 s on the WS path.
+      if (liveMode() === 'ws' && (p.speed || 0) > 0.5) sendLocation(p, false);
     },
     (err) => {
       console.warn('geolocation error', err);
@@ -1347,6 +1588,25 @@ function maybeSendLocation() {
 async function sendLocation(pos, force) {
   if (!S.user) return;
   if (!force && !S.deliveryOn) return;
+  // WS live path: while the socket is actually connected, send the fix
+  // at 1 Hz over the socket (throttled inside sendLoc) and buffer the
+  // point for the batched route-history flush — NO Firestore write.
+  // A throttled send just returns (the next fix comes in ~1 s). If
+  // the socket is not connected, fall through to Firestore below.
+  if (!force && S.deliveryOn && S._liveSocket && S._liveSocket.isConnected()) {
+    const sent = S._liveSocket.sendLoc({
+      lat: pos.lat, lng: pos.lng,
+      spd: pos.speed != null ? pos.speed : null,
+      hdg: pos.heading != null ? pos.heading : null,
+      acc: pos.accuracy != null ? pos.accuracy : null,
+      ts: pos.ts || Date.now(),
+    });
+    if (sent) {
+      S.lastSent = { ...pos };
+      ensureTrackBatcher().add({ lat: pos.lat, lng: pos.lng, ts: pos.ts || Date.now(), speed: pos.speed != null ? pos.speed : null });
+    }
+    return;
+  }
   try {
     const data = await api('/api/location', {
       action: 'updatelocation',
@@ -1833,7 +2093,7 @@ async function fillHistoryRiders() {
   opt.value = S.user.username; opt.textContent = S.user.name + ' (আমি)';
   sel.appendChild(opt);
   for (const r of S.riders) {
-    if (r.isMe) continue;
+    if (r.isMe || !r.username) continue; // WS riders without a username yet cannot be picked
     const o = document.createElement('option');
     o.value = r.username; o.textContent = r.name;
     sel.appendChild(o);
