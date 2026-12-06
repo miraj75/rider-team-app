@@ -12,7 +12,7 @@ import { createRiderApi, createNominatimGeocoder, formatNearbyAlert, proximityNo
 import { chooseRouteGeometry, createStyleGuard, ensureRouteLayersOn, setRouteDataOn } from './route-page.js';
 import { BG_ENSURE_INTERVAL_MS, backgroundStatusText, formatBridgeDiag, shouldEnsureBackground } from './bg-health.js';
 import { LIVE_WS_URL } from './live-config.js';
-import { MarkerGlider, chooseLivePath, connect as connectLiveSocket } from './live-socket.js';
+import { MarkerGlider, chooseLivePath, connect as connectLiveSocket, createMultiRoomStore, mergeLiveRiders, LIVE_MAX_AGE_MS } from './live-socket.js';
 import { createTrackBatcher } from './track-batch.js';
 
 const API = createRiderApi(createFirebaseStore(), { geocode: createNominatimGeocoder() });
@@ -59,8 +59,11 @@ const S = {
   _dotAdded: false,
   _lnPlugin: null,      // @capacitor/local-notifications plugin (Android only)
   _sysNotifAt: null,    // Map uid -> ts of last system notification (sound once per 5 min)
-  _liveSocket: null,    // Cloudflare DO live socket (null when WS path is off/down)
-  _liveOnline: null,    // Set of uids the WS room reports online (null = WS not in use)
+  _liveSocket: null,    // Cloudflare DO live socket for MY OWN team room (null when WS path is off/down)
+  _liveSockets: null,   // Map teamId -> live socket, one per team I'm a member of (own + joined)
+  _liveStore: null,     // Multi-room rider merge store (see live-socket.js)
+  _liveFirestoreRows: null, // Last fresh Firestore rider rows (merged in while any WS room is up)
+  _liveOnline: null,    // Set of uids the WS rooms report online (null = WS not in use)
   _gliders: {},         // username -> MarkerGlider (smooth marker animation)
   _myGlider: null,      // MarkerGlider for my own blue dot
   _gliderRaf: null,     // requestAnimationFrame id for the glider loop
@@ -1199,7 +1202,15 @@ function setAvatar(el, name) {
  * down, unreachable, or the URL is empty, every send/receive falls
  * back to the Firestore live path (refreshLive / sendLocation)
  * unchanged — Cloudflare being down never breaks live tracking.
- * Presence: the room's state/join/leave feed S._liveOnline (uids);
+ * MULTI-ROOM (Dec 2026): I join the room of EVERY team I'm a member
+ * of (own team + joined teams, via API.getMyTeamOwnerUids), one
+ * socket per room; every room feeds the same merge store, so a fix
+ * from any room lands in the same S.riders and no room can hide a
+ * teammate the Firestore path still sees — refreshLive merges the
+ * fresh Firestore rows in, fresher fix wins (mergeLiveRiders), and a
+ * room whose socket is down falls back to Firestore rather than
+ * vanishing. liveMode() still keys off the OWN-team socket only.
+ * Presence: the rooms' state/join/leave feed S._liveOnline (uids);
  * markers get a green presence dot while WS-live (see
  * riderMarkerHtml), and the Team tab's online avatar dot already
  * follows S.riders, which the WS handlers keep populated. */
@@ -1264,54 +1275,71 @@ function applyGliderPositions(now) {
   }
 }
 
-function handleLiveState(riders) {
-  S._liveOnline = new Set((riders || []).map((r) => r.uid));
+/** Team-owner uids whose DO rooms I should join: my own team + every
+ * team I'm a member of (API.getMyTeamOwnerUids, added with the
+ * Firestore-path fix). Falls back to my own team only when the API is
+ * unavailable — a membership read must never break live tracking. */
+async function getLiveTeamOwnerUids() {
+  try {
+    if (typeof API.getMyTeamOwnerUids === 'function') {
+      const ids = await API.getMyTeamOwnerUids();
+      if (Array.isArray(ids) && ids.length) {
+        return [...new Set(ids.filter((id) => typeof id === 'string' && id))];
+      }
+    }
+  } catch (e) { console.warn('live team list failed, own room only', e); }
+  return S.user ? [S.user.uid] : [];
+}
+
+/** Rebuild S.riders from the WS merge store (+ the last fresh
+ * Firestore rows), preserving each rider's known name/username/km.
+ * A Firestore row only fills in a rider the WS rooms do not cover,
+ * or replaces a WS row when strictly fresher (mergeLiveRiders) — so
+ * a down joined-team room never hides a rider the Firestore path
+ * still sees, and a stale doc never clobbers a live WS fix. */
+function syncRidersFromLiveStore() {
+  if (!S._liveStore) return;
   const byUid = new Map(S.riders.map((r) => [r.uid, r]));
-  S.riders = (riders || []).map((sr) => {
+  const fsByUid = new Map((S._liveFirestoreRows || []).map((r) => [r.uid, r]));
+  const now = Date.now();
+  const wsRows = S._liveStore.riders().map((sr) => {
     const prev = byUid.get(sr.uid);
+    const fs = fsByUid.get(sr.uid);
     return {
-      uid: sr.uid, username: prev ? prev.username : '',
-      name: prev ? prev.name : 'রাইডার',
+      uid: sr.uid,
+      username: (prev && prev.username) || (fs && fs.username) || '',
+      name: (prev && prev.name) || (fs && fs.name) || 'রাইডার',
       lat: sr.lat, lng: sr.lng,
       accuracy: sr.acc != null ? sr.acc : null,
       speed: sr.spd != null ? sr.spd : null,
       heading: sr.hdg != null ? sr.hdg : null,
-      updatedAt: sr.ts || Date.now(),
+      updatedAt: sr.ts || now,
       isMe: S.user ? sr.uid === S.user.uid : false,
-      todayKm: prev ? prev.todayKm : 0,
+      todayKm: prev ? prev.todayKm : (fs ? fs.todayKm : 0),
     };
   });
+  // Firestore rows go stale between 15 s polls — drop any that aged
+  // past the 10-minute rule since they were fetched.
+  const freshFs = (S._liveFirestoreRows || []).filter((r) => r && (r.updatedAt == null || now - r.updatedAt <= LIVE_MAX_AGE_MS));
+  S.riders = mergeLiveRiders(wsRows, freshFs);
+  S._liveOnline = S._liveStore.onlineUids();
   renderRiders();
   updateLiveModeBadge();
 }
 
-function handleLiveLoc(fix) {
-  if (!fix || !fix.uid) return;
-  const prev = S.riders.find((r) => r.uid === fix.uid);
-  if (prev) {
-    prev.lat = fix.lat; prev.lng = fix.lng;
-    prev.speed = fix.spd != null ? fix.spd : null;
-    prev.heading = fix.hdg != null ? fix.hdg : null;
-    prev.accuracy = fix.acc != null ? fix.acc : null;
-    prev.updatedAt = fix.ts || Date.now();
-  } else {
-    // A rider the Firestore cache does not know yet (joined after the
-    // last refreshLive): show them with a placeholder name; the next
-    // refreshLive enriches the name/username from the team.
-    S.riders.push({
-      uid: fix.uid, username: '', name: 'রাইডার',
-      lat: fix.lat, lng: fix.lng,
-      accuracy: fix.acc != null ? fix.acc : null,
-      speed: fix.spd != null ? fix.spd : null,
-      heading: fix.hdg != null ? fix.hdg : null,
-      updatedAt: fix.ts || Date.now(),
-      isMe: S.user ? fix.uid === S.user.uid : false,
-      todayKm: 0,
-    });
-  }
-  if (!S._liveOnline) S._liveOnline = new Set();
-  S._liveOnline.add(fix.uid);
-  renderRiders();
+function handleLiveState(riders, teamId) {
+  if (!S._liveStore) return;
+  // One room's snapshot replaces ONLY that room's rows (the store
+  // owns the per-room bookkeeping) — it can never wipe another
+  // room's riders.
+  S._liveStore.applyState(teamId, riders);
+  syncRidersFromLiveStore();
+}
+
+function handleLiveLoc(fix, teamId) {
+  if (!fix || !fix.uid || !S._liveStore) return;
+  S._liveStore.applyLoc(teamId, fix);
+  syncRidersFromLiveStore();
   // Proximity alert on the WS path (no server nearby list here):
   // same radius + 5-minute key as the refreshLive path.
   if (!S.user || fix.uid === S.user.uid || !S.myPos) return;
@@ -1327,44 +1355,85 @@ function handleLiveLoc(fix) {
   }
 }
 
-/** Connect the WS room (own team) when Delivery is ON and the WS path
- * is configured. Returns true when a socket object exists; a failed
+/** Join the WS room of EVERY team I'm a member of (own team + joined
+ * teams), one socket per room — each room's handlers feed the same
+ * merge store, so a fix from any room lands in the same S.riders.
+ * Re-derives the room list on every call (Delivery ON, foreground
+ * return, team change): rooms I left / was removed from are closed
+ * and their riders dropped. Never stacks a second socket for a room
+ * that already has one (connecting/backing off counts). A failed
+ * membership read falls back to the own-team room only, and a failed
  * connect is NOT an error for the app — the socket retries with
  * backoff internally and Firestore carries live tracking meanwhile.
- * Never stacks a second socket while one is connecting/backing off. */
-function ensureLiveSocket() {
+ * Returns a promise of true when at least one socket object exists. */
+let _liveSocketRefresh = null; // in-flight re-derive (avoid stacking)
+async function ensureLiveSocket() {
   if (!liveWsEnabled() || !S.user || !S.deliveryOn) return false;
-  if (S._liveSocket) return true;
-  try {
-    S._liveSocket = connectLiveSocket(LIVE_WS_URL, async () => {
-      const t = (typeof API.getAuthTokens === 'function') ? await API.getAuthTokens() : null;
-      return t ? t.idToken : null;
-    }, {
-      onState: (riders) => handleLiveState(riders),
-      onLoc: (fix) => handleLiveLoc(fix),
-      onJoin: (uid) => {
-        if (!S._liveOnline) S._liveOnline = new Set();
-        S._liveOnline.add(uid);
-        updateLiveModeBadge();
-      },
-      onLeave: (uid) => {
-        if (S._liveOnline) S._liveOnline.delete(uid);
-        S.riders = S.riders.filter((r) => r.uid !== uid);
-        renderRiders();
-        updateLiveModeBadge();
-      },
-      onStatus: () => updateLiveModeBadge(),
-    }, { teamId: S.user.uid });
-    return true;
-  } catch (e) {
-    console.warn('live socket connect failed', e);
-    S._liveSocket = null;
-    return false;
-  }
+  if (_liveSocketRefresh) return _liveSocketRefresh;
+  _liveSocketRefresh = (async () => {
+    try {
+      const wanted = await getLiveTeamOwnerUids();
+      // Membership may have changed while the read was in flight.
+      if (!liveWsEnabled() || !S.user || !S.deliveryOn) return false;
+      if (!S._liveSockets) S._liveSockets = new Map();
+      if (!S._liveStore) S._liveStore = createMultiRoomStore();
+      // Close rooms I no longer belong to (left / removed): their
+      // riders must stop showing.
+      for (const teamId of [...S._liveSockets.keys()]) {
+        if (!wanted.includes(teamId)) {
+          try { S._liveSockets.get(teamId).close(); } catch (e) { /* ignore */ }
+          S._liveSockets.delete(teamId);
+          S._liveStore.dropRoom(teamId);
+        }
+      }
+      for (const teamId of wanted) {
+        if (S._liveSockets.has(teamId)) continue;
+        try {
+          const sock = connectLiveSocket(LIVE_WS_URL, async () => {
+            const t = (typeof API.getAuthTokens === 'function') ? await API.getAuthTokens() : null;
+            return t ? t.idToken : null;
+          }, {
+            onState: (riders) => handleLiveState(riders, teamId),
+            onLoc: (fix) => handleLiveLoc(fix, teamId),
+            onJoin: (uid) => {
+              if (!S._liveStore) return;
+              S._liveStore.applyJoin(teamId, uid);
+              syncRidersFromLiveStore();
+            },
+            onLeave: (uid) => {
+              if (!S._liveStore) return;
+              S._liveStore.applyLeave(teamId, uid);
+              syncRidersFromLiveStore();
+            },
+            onStatus: () => updateLiveModeBadge(),
+          }, { teamId });
+          S._liveSockets.set(teamId, sock);
+        } catch (e) {
+          console.warn('live socket connect failed for team ' + teamId, e);
+        }
+      }
+      // Own-team socket stays the liveMode() signal (today's behaviour).
+      S._liveSocket = S._liveSockets.get(S.user.uid) || null;
+      if (S._liveSockets.size) syncRidersFromLiveStore(); // drop riders of closed rooms
+      return S._liveSockets.size > 0;
+    } finally {
+      _liveSocketRefresh = null;
+    }
+  })();
+  return _liveSocketRefresh;
 }
 function closeLiveSocket() {
-  try { if (S._liveSocket) S._liveSocket.close(); } catch (e) { /* ignore */ }
+  try {
+    if (S._liveSockets) {
+      for (const sock of S._liveSockets.values()) {
+        try { sock.close(); } catch (e) { /* ignore */ }
+      }
+    } else if (S._liveSocket) S._liveSocket.close();
+  } catch (e) { /* ignore */ }
+  S._liveSockets = null;
   S._liveSocket = null;
+  S._liveStore = null;
+  S._liveFirestoreRows = null;
   S._liveOnline = null;
   updateLiveModeBadge();
 }
@@ -1374,12 +1443,19 @@ async function refreshLive() {
   if (!S.user) return;
   try {
     const data = await api('/api/location', { action: 'getliveteam' });
-    // WS path owns rider positions while it is connected — a Firestore
-    // poll must never clobber a fresher WS fix with a stale doc read.
-    // Firestore still supplies the server copy of MY location, today's
-    // km, pending count and badges on both paths.
+    // Rider positions come from BOTH sources, merged fresher-wins
+    // (mergeLiveRiders): the WS rooms own the riders they cover, and
+    // Firestore fills in the rest — a joined-team room whose socket is
+    // down falls back to Firestore instead of vanishing, and a
+    // Firestore poll can never clobber a fresher WS fix. Riders in
+    // neither source drop out. With no WS room at all this is exactly
+    // today's behaviour (S.riders = Firestore riders). Firestore
+    // still supplies the server copy of MY location, today's km,
+    // pending count and badges on both paths.
     const wsLive = liveMode() === 'ws';
-    if (!wsLive) S.riders = data.riders || [];
+    S._liveFirestoreRows = data.riders || [];
+    if (S._liveStore) syncRidersFromLiveStore();
+    else S.riders = data.riders || [];
     // Server copy of MY location (the native background service's GPS
     // fixes): if the WebView GPS has not delivered a fix, the dot and
     // geofence use this real position instead of staying blank. This is
@@ -1409,7 +1485,7 @@ async function refreshLive() {
     const gained = [...mates].some((u) => !(S._seenMates || (S._seenMates = new Set())).has(u));
     if (!wsLive) S._seenMates = mates;
     if (gained && S.myPos && S.deliveryOn) sendLocation(S.myPos, true);
-    if (!wsLive) renderRiders();
+    if (!S._liveStore) renderRiders(); // syncRidersFromLiveStore already rendered
     const me = S.riders.find((r) => r.isMe);
     $('profileKm').textContent = me ? fmtKm(me.todayKm) : '০ কি.মি.';
     updateBadges(data.pendingCount || 0);
@@ -1554,13 +1630,17 @@ async function startBackgroundService(opts) {
     // 4. Tokens + start. The service refreshes the ID token itself.
     const tokens = (typeof API.getAuthTokens === 'function') ? await API.getAuthTokens() : null;
     if (!tokens) return false;
+    // Native WS live path (Cloudflare DO rooms): one room per team I'm
+    // a member of (own + joined) — teamIds is the list, teamId stays
+    // for older APKs that only know the single own-team room.
+    const teamIds = await getLiveTeamOwnerUids();
     const res = await bgCall('start', {
       uid: tokens.uid, username: S.user.username,
       idToken: tokens.idToken, refreshToken: tokens.refreshToken,
       apiKey: firebaseConfig.apiKey, alertRadius: S.radiusM,
       // Native WS live path (Cloudflare DO room): both-or-neither.
       // Empty LIVE_WS_URL = WS disabled -> native keeps Firestore live.
-      ...(LIVE_WS_URL ? { wsUrl: LIVE_WS_URL, teamId: S.user.uid } : {}),
+      ...(LIVE_WS_URL ? { wsUrl: LIVE_WS_URL, teamId: S.user.uid, teamIds } : {}),
     });
     if (res && res.started) {
       S._bgEverStarted = true;
@@ -1649,9 +1729,11 @@ async function stopBackgroundService() {
 // If the user granted "Allow all the time" in Settings and came back,
 // retry the background start while Delivery is still ON. Otherwise,
 // quietly re-check the service (it may have been killed while the app
-// was hidden) and restart it if it is dead.
+// was hidden) and restart it if it is dead. Either way, re-derive the
+// WS rooms — membership may have changed while the app was hidden.
 document.addEventListener('visibilitychange', () => {
   if (document.hidden || !S.deliveryOn) return;
+  ensureLiveSocket(); // re-join rooms of teams I joined / leave rooms I left
   if (S._bgPending) startBackgroundService();
   else ensureBackgroundServiceQuiet();
 });
@@ -1797,24 +1879,37 @@ function maybeSendLocation() {
 async function sendLocation(pos, force) {
   if (!S.user) return;
   if (!force && !S.deliveryOn) return;
-  // WS live path: while the socket is actually connected, send the fix
-  // at 1 Hz over the socket (throttled inside sendLoc) and buffer the
-  // point for the batched route-history flush — NO Firestore write.
-  // A throttled send just returns (the next fix comes in ~1 s). If
-  // the socket is not connected, fall through to Firestore below.
-  if (!force && S.deliveryOn && S._liveSocket && S._liveSocket.isConnected()) {
-    const sent = S._liveSocket.sendLoc({
+  // WS live path: while ANY room socket is actually connected, send
+  // the fix at 1 Hz over EVERY connected room socket (each socket
+  // throttles inside sendLoc, so every room gets the fix at most once
+  // per second) and buffer the point for the batched route-history
+  // flush — NO Firestore write. A throttled send just returns (the
+  // next fix comes in ~1 s). If NO room socket is connected, fall
+  // through to Firestore below.
+  if (!force && S.deliveryOn) {
+    const sockets = S._liveSockets ? [...S._liveSockets.values()]
+      : (S._liveSocket ? [S._liveSocket] : []);
+    let anyConnected = false;
+    let sentAny = false;
+    const fix = {
       lat: pos.lat, lng: pos.lng,
       spd: pos.speed != null ? pos.speed : null,
       hdg: pos.heading != null ? pos.heading : null,
       acc: pos.accuracy != null ? pos.accuracy : null,
       ts: pos.ts || Date.now(),
-    });
-    if (sent) {
-      S.lastSent = { ...pos };
-      ensureTrackBatcher().add({ lat: pos.lat, lng: pos.lng, ts: pos.ts || Date.now(), speed: pos.speed != null ? pos.speed : null });
+    };
+    for (const sock of sockets) {
+      if (!sock.isConnected()) continue;
+      anyConnected = true;
+      try { if (sock.sendLoc(fix)) sentAny = true; } catch (e) { /* next fix retries */ }
     }
-    return;
+    if (anyConnected) {
+      if (sentAny) {
+        S.lastSent = { ...pos };
+        ensureTrackBatcher().add({ lat: pos.lat, lng: pos.lng, ts: pos.ts || Date.now(), speed: pos.speed != null ? pos.speed : null });
+      }
+      return;
+    }
   }
   try {
     const data = await api('/api/location', {
@@ -2052,6 +2147,10 @@ async function loadTeam() {
     if (!out.children.length) out.innerHTML = '<li class="muted">আপনি কোনো অনুরোধ পাঠাননি।</li>';
 
     loadPendingSignups();
+    // Team membership may just have changed (joined / left / removed)
+    // — re-derive the WS rooms so a left room is dropped and a newly
+    // joined room is opened. No-op while Delivery is OFF.
+    ensureLiveSocket();
   } catch (e) {
     console.warn('team load failed', e);
   }
