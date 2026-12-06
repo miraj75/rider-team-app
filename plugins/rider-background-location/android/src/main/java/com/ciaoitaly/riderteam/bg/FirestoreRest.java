@@ -70,6 +70,121 @@ public class FirestoreRest {
     private final Map<String, Long> lastAlertAt = new ConcurrentHashMap<>();
     private String myName = null;
 
+    /** Called on the service's executor thread when MY proximity logic
+     * fires about a teammate — the service posts the system notification
+     * on the phone (same enriched text as the Firestore item). */
+    public interface ProximityListener {
+        void onProximityAlert(String teammateUid, String text);
+    }
+
+    private ProximityListener proximityListener;
+
+    public void setProximityListener(ProximityListener listener) {
+        this.proximityListener = listener;
+    }
+
+    /* ================= proximity alert text (road + direction) =================
+     * Same rules as the web side (firebase-api.js): Nominatim reverse-geocode
+     * (free, no key, 5 s timeout, 5-min cache by rounded coords) for the
+     * road name, GPS heading -> Bengali 8-point compass, "দাঁড়িয়ে আছে"
+     * when still. A failed lookup degrades to name + distance — never
+     * breaks or delays the alert. */
+
+    private static final String[] COMPASS_BN = {
+            "উত্তর", "উত্তর-পূর্ব", "পূর্ব", "দক্ষিণ-পূর্ব",
+            "দক্ষিণ", "দক্ষিণ-পশ্চিম", "পশ্চিম", "উত্তর-পশ্চিম"
+    };
+
+    private static String compassBn(double heading) {
+        if (Double.isNaN(heading)) return null;
+        double h = ((heading % 360) + 360) % 360;
+        return COMPASS_BN[(int) Math.floor((h + 22.5) / 45) % 8];
+    }
+
+    private static String directionText(double speed, Double heading) {
+        if (heading == null || Double.isNaN(heading) || speed < 0.5) return "দাঁড়িয়ে আছে";
+        return compassBn(heading) + " দিকে যাচ্ছে";
+    }
+
+    private static final String BN_DIGITS = "০১২৩৪৫৬৭৮৯";
+
+    private static String bnDigits(long n) {
+        String s = String.valueOf(n);
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            out.append(Character.isDigit(c) ? BN_DIGITS.charAt(c - '0') : c);
+        }
+        return out.toString();
+    }
+
+    private static String formatNearbyAlert(String name, long distanceM, String road,
+                                          double speed, Double heading) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(name).append(" তোমার কাছে আছে (").append(bnDigits(distanceM)).append(" মি)");
+        if (road != null && !road.isEmpty()) sb.append(" • ").append(road).append("-তে");
+        sb.append(" • ").append(directionText(speed, heading));
+        return sb.toString();
+    }
+
+    private static class CachedRoad {
+        final String road;
+        final long at;
+
+        CachedRoad(String road, long at) {
+            this.road = road;
+            this.at = at;
+        }
+    }
+
+    private final Map<String, CachedRoad> roadCache = new ConcurrentHashMap<>();
+
+    /** Reverse-geocode one point to "Road, Suburb" (or null). Never throws. */
+    private String reverseGeocode(double lat, double lng) {
+        String key = String.format(Locale.US, "%.3f,%.3f", lat, lng);
+        CachedRoad hit = roadCache.get(key);
+        if (hit != null && System.currentTimeMillis() - hit.at < 5 * 60 * 1000) return hit.road;
+        String road = null;
+        HttpURLConnection conn = null;
+        try {
+            String url = "https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=" + lat
+                    + "&lon=" + lng + "&zoom=18&addressdetails=1";
+            conn = (HttpURLConnection) new URL(url).openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(5000);
+            conn.setReadTimeout(5000);
+            conn.setRequestProperty("User-Agent", "RiderTeam/1.0 (rider-team-app)");
+            conn.setRequestProperty("Accept", "application/json");
+            if (conn.getResponseCode() == 200) {
+                StringBuilder sb = new StringBuilder();
+                try (BufferedReader r = new BufferedReader(
+                        new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = r.readLine()) != null) sb.append(line);
+                }
+                JSONObject address = new JSONObject(sb.toString()).optJSONObject("address");
+                if (address != null) {
+                    String r = address.optString("road", null);
+                    String s = address.optString("suburb", null);
+                    StringBuilder parts = new StringBuilder();
+                    if (r != null && !r.isEmpty()) parts.append(r);
+                    if (s != null && !s.isEmpty() && !s.equals(r)) {
+                        if (parts.length() > 0) parts.append(", ");
+                        parts.append(s);
+                    }
+                    road = parts.length() > 0 ? parts.toString() : null;
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "reverse geocode failed: " + e.getMessage());
+            road = null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+        roadCache.put(key, new CachedRoad(road, System.currentTimeMillis()));
+        return road;
+    }
+
     public FirestoreRest(String apiKey, String idToken, String refreshToken, SharedPreferences prefs) {
         this.apiKey = apiKey;
         this.idToken = idToken;
@@ -376,7 +491,7 @@ public class FirestoreRest {
 
     /** Write one background fix: location doc + day-track point + proximity alerts. */
     public void sendLocationFix(String uid, String username, double lat, double lng,
-                                float accuracy, float speed, int alertRadius) {
+                                float accuracy, float speed, float bearing, int alertRadius) {
         long now = System.currentTimeMillis();
         try {
             Set<String> sharedWith = computeSharedWith(uid);
@@ -390,11 +505,12 @@ public class FirestoreRest {
             loc.put("lng", dblVal(lng));
             loc.put("accuracy", accuracy >= 0 ? dblVal(accuracy) : nullVal());
             loc.put("speed", speed >= 0 ? dblVal(speed) : nullVal());
+            loc.put("heading", bearing >= 0 ? dblVal(bearing) : nullVal());
             loc.put("deliveryOn", boolVal(true));
             loc.put("updatedAt", intVal(now));
             loc.put("sharedWith", arrVal(sharedList));
             List<String> mask = new ArrayList<>();
-            for (String k : new String[]{"uid", "username", "lat", "lng", "accuracy", "speed", "deliveryOn", "updatedAt", "sharedWith"}) {
+            for (String k : new String[]{"uid", "username", "lat", "lng", "accuracy", "speed", "heading", "deliveryOn", "updatedAt", "sharedWith"}) {
                 mask.add(k);
             }
             patchDoc("locations", uid, loc, mask);
@@ -420,8 +536,31 @@ public class FirestoreRest {
                 Long last = lastAlertAt.get(otherUid);
                 if (last != null && now - last < ALERT_COOLDOWN_MS) continue;
                 lastAlertAt.put(otherUid, now);
-                String name = myName != null ? myName : username;
-                pushNotif(otherUid, username, name + " তোমার কাছে আছে");
+                String myDisplayName = myName != null ? myName : username;
+                // The teammate's display name (best effort — username fallback).
+                String mateName = getString(fieldsOf(getDoc("users", otherUid)), "name");
+                if (mateName == null || mateName.isEmpty()) mateName = getString(oFields, "username");
+                if (mateName == null || mateName.isEmpty()) mateName = otherUid;
+                // 1. Firestore item FOR the teammate, about ME: my road + my direction.
+                double mySpeed = speed >= 0 ? speed : 0;
+                Double myHeading = bearing >= 0 ? (double) bearing : null;
+                String roadMe = reverseGeocode(lat, lng);
+                String textForMate = formatNearbyAlert(myDisplayName, Math.round(dM), roadMe, mySpeed, myHeading);
+                pushNotif(otherUid, username, textForMate);
+                // 2. System notification on THIS phone, about the TEAMMATE:
+                // their road + their direction (from their location doc).
+                Double oSpeed = getDouble(oFields, "speed");
+                Double oHeading = getDouble(oFields, "heading");
+                String roadMate = reverseGeocode(oLat, oLng);
+                String textForMe = formatNearbyAlert(mateName, Math.round(dM), roadMate,
+                        oSpeed != null ? oSpeed : 0, oHeading);
+                if (proximityListener != null) {
+                    try {
+                        proximityListener.onProximityAlert(otherUid, textForMe);
+                    } catch (Exception e) {
+                        Log.w(TAG, "proximity listener failed: " + e.getMessage());
+                    }
+                }
             }
         } catch (Exception e) {
             Log.w(TAG, "sendLocationFix error: " + e.getMessage());

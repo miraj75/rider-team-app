@@ -8,6 +8,7 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.location.Location;
 import android.os.Build;
@@ -16,6 +17,7 @@ import android.os.Looper;
 import android.util.Log;
 
 import androidx.core.app.NotificationCompat;
+import androidx.core.content.ContextCompat;
 
 import com.google.android.gms.location.FusedLocationProviderClient;
 import com.google.android.gms.location.LocationCallback;
@@ -50,6 +52,14 @@ public class RiderLocationService extends Service {
     private static final String TAG = "RiderBgLoc";
     private static final int NOTIF_ID = 1001;
     private static final String CHANNEL_ID = "rider-team-location";
+
+    /** Proximity alerts: a DEDICATED channel (IMPORTANCE_DEFAULT, sound
+     * on) — the foreground service's own persistent notification stays
+     * IMPORTANCE_LOW and silent, so it never makes noise. The id is the
+     * SAME per-teammate id the web engine uses (proximityNotifId, from
+     * the uid hash), so the two engines can never stack two
+     * notifications or two sounds for the same teammate. */
+    private static final String PROXIMITY_CHANNEL_ID = "rider_proximity";
 
     /** True while the service object exists in this process. */
     static volatile boolean sRunning = false;
@@ -92,6 +102,7 @@ public class RiderLocationService extends Service {
                 prefs.getString("idToken", ""),
                 prefs.getString("refreshToken", ""),
                 prefs);
+        rest.setProximityListener((teammateUid, text) -> postProximityNotification(teammateUid, text));
         Notification notif = buildNotification();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION);
@@ -172,8 +183,45 @@ public class RiderLocationService extends Service {
         final double lng = loc.getLongitude();
         final float accuracy = loc.hasAccuracy() ? loc.getAccuracy() : -1f;
         final float speed = loc.hasSpeed() ? loc.getSpeed() : -1f;
+        final float bearing = loc.hasBearing() ? loc.getBearing() : -1f;
         final int radius = alertRadius;
-        executor.execute(() -> rest.sendLocationFix(uid, username, lat, lng, accuracy, speed, radius));
+        executor.execute(() -> rest.sendLocationFix(uid, username, lat, lng, accuracy, speed, bearing, radius));
+    }
+
+    /** System notification for a proximity alert (background/locked).
+     * Same id per teammate as the web engine (uid hash), onlyAlertOnce
+     * so an update never re-sounds, auto-cancel on tap, opens the app.
+     * Android 13+ needs POST_NOTIFICATIONS — if it was denied we simply
+     * stay silent (the bell list still has the alert). */
+    private void postProximityNotification(String teammateUid, String text) {
+        try {
+            if (Build.VERSION.SDK_INT >= 33
+                    && ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS)
+                            != PackageManager.PERMISSION_GRANTED) {
+                return;
+            }
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            int id = 3000 + ((teammateUid.hashCode() & 0x7fffffff) % 100000);
+            Intent openApp = getPackageManager().getLaunchIntentForPackage(getPackageName());
+            PendingIntent openPending = openApp != null
+                    ? PendingIntent.getActivity(this, 0, openApp,
+                            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE)
+                    : null;
+            NotificationCompat.Builder b = new NotificationCompat.Builder(this, PROXIMITY_CHANNEL_ID)
+                    .setContentTitle("Rider Team")
+                    .setContentText(text)
+                    .setStyle(new NotificationCompat.BigTextStyle().bigText(text))
+                    .setSmallIcon(android.R.drawable.ic_menu_mylocation)
+                    .setAutoCancel(true)
+                    .setOnlyAlertOnce(true);
+            if (openPending != null) b.setContentIntent(openPending);
+            nm.notify(id, b.build());
+        } catch (SecurityException e) {
+            Log.w(TAG, "cannot post proximity notification (permission): " + e.getMessage());
+        } catch (Exception e) {
+            Log.w(TAG, "proximity notification failed: " + e.getMessage());
+        }
     }
 
     private void createNotificationChannel() {
@@ -184,6 +232,13 @@ public class RiderLocationService extends Service {
                 CHANNEL_ID, "Rider Team লোকেশন", NotificationManager.IMPORTANCE_LOW);
         ch.setDescription("ডেলিভারি চালু থাকলে আপনার অবস্থান টিমের সাথে শেয়ার হচ্ছে।");
         nm.createNotificationChannel(ch);
+        // Proximity alerts: default importance (sound on). Created here
+        // so the sound behaviour is ours even if the web plugin's
+        // default channel would be silent.
+        NotificationChannel px = new NotificationChannel(
+                PROXIMITY_CHANNEL_ID, "Rider Team কাছাকাছি সতর্কতা", NotificationManager.IMPORTANCE_DEFAULT);
+        px.setDescription("টিমের কেউ কাছে এলে সতর্কতা।");
+        nm.createNotificationChannel(px);
     }
 
     private Notification buildNotification() {
