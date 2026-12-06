@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-<meta name="theme-color" content="#0b5fff">
+<meta name="theme-color" content="#01204f">
 <title>Rider Team — রাইডার টিম</title>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 <link rel="stylesheet" href="style.css">
@@ -51,7 +51,15 @@
   <!-- ===== Main app ===== -->
   <section id="mainView" class="view hidden">
     <header class="topbar">
-      <div class="brand"><img src="logo.png" alt="Rider Team" class="brand-logo"> Rider Team</div>
+      <span class="flag-ribbon" aria-hidden="true"></span>
+      <div class="brand">
+        <img src="logo.png" alt="Rider Team" class="brand-logo">
+        <span class="brand-divider" aria-hidden="true"></span>
+        <span class="brand-text">
+          <span class="brand-name">Rider Team</span>
+          <span class="brand-sub"><span class="live-dot"></span>লাইভ লোকেশন ট্রাকিং</span>
+        </span>
+      </div>
       <div class="top-actions">
         <button id="bellBtn" class="icon-btn" type="button" aria-label="নোটিফিকেশন">🔔<span id="bellBadge" class="badge hidden">0</span></button>
         <button id="deliveryToggle" class="delivery off" type="button" aria-pressed="false">ডেলিভারি: বন্ধ</button>
@@ -60,16 +68,24 @@
 
     <!-- Live map tab -->
     <section id="tab-map" class="tab-page active">
-      <div id="map"></div>
+      <div class="map-wrap">
+        <div id="map"></div>
+        <button id="layersBtn" class="map-fab fab-tl" type="button" aria-label="ম্যাপের ধরন বদলান"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 13 9 5 9-5"/></svg></button>
+        <button id="centerBtn" class="map-fab fab-tr" type="button" aria-label="আমার অবস্থান"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="6.5"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg></button>
+        <div class="zoom-fab">
+          <button id="zoomInBtn" type="button" aria-label="জুম ইন">+</button>
+          <button id="zoomOutBtn" type="button" aria-label="জুম আউট">−</button>
+        </div>
+        <div class="radius-pill">
+          <span class="radius-pin">📍</span>
+          <span class="radius-text"><span class="radius-title">সতর্কতার ব্যাসার্ধ</span><strong id="radiusLabel">৫০০ মি</strong></span>
+          <input id="radiusSlider" type="range" min="200" max="1000" step="50" value="500" aria-label="সতর্কতার ব্যাসার্ধ">
+          <span id="radiusBadge" class="radius-badge">৫০০ মি</span>
+        </div>
+      </div>
       <div id="navBanner" class="nav-banner hidden">
         <div><strong id="navTarget">—</strong><br><span id="navInfo">—</span></div>
         <button id="navEndBtn" class="btn small" type="button">শেষ করো</button>
-      </div>
-      <div class="map-controls">
-        <label>সতর্কতার ব্যাসার্ধ: <strong id="radiusLabel">৫০০ মি</strong>
-          <input id="radiusSlider" type="range" min="200" max="1000" step="50" value="500">
-        </label>
-        <button id="centerBtn" class="btn small" type="button">📍 আমার অবস্থান</button>
       </div>
       <div id="enginePanel" class="engine">
         <strong>🔋 ব্যাটারি সেভার</strong>
@@ -84,35 +100,37 @@
 
     <!-- Team tab -->
     <section id="tab-team" class="tab-page">
-      <div class="card">
-        <h2>আমার টিম</h2>
-        <div class="team-name-row">
-          <strong id="ownTeamName">—</strong>
-          <button id="renameBtn" class="btn small" type="button">নাম বদলান</button>
-        </div>
-        <div class="share-row">
-          <span>আমার ইউজারনেম: <strong id="myUsername">@—</strong></span>
-          <button id="copyUsernameBtn" class="btn small" type="button">📋 ইউজারনেম কপি করুন</button>
+      <div class="card team-head-card">
+        <div class="card-title"><span class="title-icon">👥</span><h2>আমার টিম</h2></div>
+        <div class="team-head">
+          <span id="ownTeamAvatar" class="avatar big">?</span>
+          <div class="team-head-info">
+            <strong id="ownTeamName">—</strong>
+            <span class="muted">আমার ইউজারনেম: <strong id="myUsername">@—</strong></span>
+            <button id="copyUsernameBtn" class="btn small outline" type="button">📋 ইউজারনেম কপি করুন</button>
+          </div>
+          <button id="renameBtn" class="btn small outline" type="button">✏️ নাম বদলান</button>
         </div>
       </div>
       <div class="card">
-        <h2>টিমে যোগ দিন</h2>
+        <div class="card-title"><span class="title-icon">🔗</span><h2>টিমে যোগ দিন</h2></div>
+        <p class="muted card-sub">রাইডারের ইউজারনেম লিখে টিমে যোগ দিন</p>
         <div class="join-row">
-          <input id="joinUsernameInput" type="text" placeholder="রাইডারের ইউজারনেম লিখুন">
+          <div class="join-input-wrap"><span class="join-at">@</span><input id="joinUsernameInput" type="text" placeholder="রাইডারের ইউজারনেম লিখুন"></div>
           <button id="joinBtn" class="btn primary" type="button">অনুরোধ পাঠান</button>
         </div>
         <p id="joinMsg" class="muted"></p>
       </div>
       <div class="card">
-        <h2>সদস্যরা</h2>
-        <ul id="memberList" class="list"></ul>
+        <div class="card-title"><span class="title-icon">👥</span><h2 id="membersTitle">সদস্যরা</h2></div>
+        <ul id="memberList" class="list member-list"></ul>
       </div>
-      <div class="card">
-        <h2>যোগ দেওয়ার অনুরোধ <span id="pendingBadge" class="badge hidden">0</span></h2>
+      <div class="card requests-card">
+        <div class="card-title"><span class="title-icon">📩</span><h2>যোগ দেওয়ার অনুরোধ <span id="pendingBadge" class="badge hidden">0</span></h2></div>
         <ul id="requestList" class="list"></ul>
       </div>
       <div class="card">
-        <h2>আমি যে টিমগুলোতে আছি</h2>
+        <div class="card-title"><span class="title-icon">ℹ️</span><h2>আমি যে টিমগুলোতে আছি</h2></div>
         <ul id="joinedList" class="list"></ul>
       </div>
       <div class="card">
@@ -124,41 +142,58 @@
     <!-- History tab -->
     <section id="tab-history" class="tab-page">
       <div class="card">
-        <h2>আজকের রুট / ইতিহাস</h2>
-        <label>তারিখ
-          <input id="historyDate" type="date">
-        </label>
-        <label>রাইডার
-          <select id="historyRider"></select>
-        </label>
-        <button id="historyLoadBtn" class="btn primary" type="button">দেখুন</button>
+        <div class="card-title"><span class="title-icon">📅</span><h2>আজকের রুট / ইতিহাস</h2></div>
+        <div class="picker-row">
+          <label class="picker"><span class="picker-label">📅 তারিখ</span><input id="historyDate" type="date"></label>
+          <label class="picker"><span class="picker-label">👤 রাইডার</span><select id="historyRider"></select></label>
+        </div>
+        <button id="historyLoadBtn" class="btn primary big" type="button">🧭 দেখুন</button>
         <div id="historySummary" class="summary"></div>
         <ul id="stopList" class="list"></ul>
       </div>
-      <div id="historyMap" class="history-map"></div>
+      <div class="history-map-wrap">
+        <div id="historyMap" class="history-map"></div>
+        <button id="histLayersBtn" class="map-fab fab-tr" type="button" aria-label="ম্যাপের ধরন বদলান"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 13 9 5 9-5"/></svg></button>
+        <div class="zoom-fab zoom-tl">
+          <button id="histZoomInBtn" type="button" aria-label="জুম ইন">+</button>
+          <button id="histZoomOutBtn" type="button" aria-label="জুম আউট">−</button>
+        </div>
+      </div>
     </section>
 
     <!-- Profile tab -->
     <section id="tab-profile" class="tab-page">
-      <div class="card">
-        <h2>প্রোফাইল</h2>
-        <p>নাম: <strong id="profileName">—</strong></p>
-        <p>ইউজারনেম: <strong id="profileUsername">@—</strong></p>
-        <p>আজকের দূরত্ব: <strong id="profileKm">—</strong></p>
-        <p>ডেলিভারি মোড: <strong id="profileDelivery">বন্ধ</strong></p>
-        <button id="logoutBtn" class="btn danger" type="button">লগ আউট</button>
+      <div class="card profile-card">
+        <div class="card-title"><span class="title-icon">👤</span><h2>প্রোফাইল</h2></div>
+        <div class="profile-head">
+          <span id="profileAvatar" class="avatar big">?</span>
+          <div class="profile-head-info">
+            <strong id="profileName">—</strong>
+            <span id="profileUsername" class="muted">@—</span>
+            <span class="member-line"><span class="live-dot"></span>সদস্য • রাইডার</span>
+          </div>
+        </div>
+        <div class="profile-stats">
+          <div class="stat-mini"><span class="stat-icon">🧭</span><span class="stat-label">আজকের দূরত্ব</span><strong id="profileKm">—</strong></div>
+          <div class="stat-mini"><span class="stat-icon">📦</span><span class="stat-label">ডেলিভারি মোড</span><strong id="profileDelivery" class="off">বন্ধ</strong></div>
+        </div>
+        <button id="logoutBtn" class="btn danger big" type="button">↪ লগ আউট</button>
       </div>
       <div class="card">
-        <h2>কিভাবে কাজ করে</h2>
-        <p class="muted">ডেলিভারি অন করলে আপনার লাইভ অবস্থান শুধু আপনার টিমের সদস্যরাই দেখতে পাবে। টিমে যোগ দিতে অন্য রাইডারের ইউজারনেম দিয়ে অনুরোধ পাঠান — টিমের মালিক অনুমোদন করলেই আপনি সদস্য হবেন।</p>
+        <div class="card-title"><span class="title-icon">ℹ️</span><h2>কিভাবে কাজ করে</h2></div>
+        <ol class="steps">
+          <li><span class="step-icon green">▶</span><div><strong>১. ডেলিভারি অন করুন</strong><p>ডেলিভারি অন করলে আপনার লাইভ অবস্থান শুরু হবে।</p></div></li>
+          <li><span class="step-icon blue">👥</span><div><strong>২. টিমের সদস্যদের দেখুন</strong><p>টিমের সদস্যদের লাইভ অবস্থান ও রুট দেখতে পারবেন।</p></div></li>
+          <li><span class="step-icon purple">🔗</span><div><strong>৩. টিমে যোগ দিন</strong><p>অন্য রাইডারের ইউজারনেম দিয়ে অনুরোধ পাঠান। টিমের মালিক অনুমোদন করলে আপনি সদস্য হবেন।</p></div></li>
+        </ol>
       </div>
     </section>
 
     <nav class="bottomnav">
-      <button data-tab="map" class="nav-btn active" type="button">🗺️<span>লাইভ ম্যাপ</span></button>
-      <button data-tab="team" class="nav-btn" type="button">👥<span>টিম</span><span id="teamBadge" class="badge hidden">0</span></button>
-      <button data-tab="history" class="nav-btn" type="button">🛣️<span>আজকের রুট</span></button>
-      <button data-tab="profile" class="nav-btn" type="button">👤<span>প্রোফাইল</span></button>
+      <button data-tab="map" class="nav-btn active" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M9 4 3 6v14l6-2 6 2 6-2V4l-6 2-6-2Z"/><path d="M9 4v14M15 6v14"/></svg><span>লাইভ ম্যাপ</span></button>
+      <button data-tab="team" class="nav-btn" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.8-3.2 3.4-5 6.5-5s5.7 1.8 6.5 5"/><circle cx="17" cy="9" r="2.5"/><path d="M16.5 15.4c2.4.4 4.2 1.9 4.9 4.1"/></svg><span>টিম</span><span id="teamBadge" class="badge hidden">0</span></button>
+      <button data-tab="history" class="nav-btn" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M3 10h18M8 3v4M16 3v4"/></svg><span>আজকের রুট</span></button>
+      <button data-tab="profile" class="nav-btn" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c1-4 4.5-6 8-6s7 2 8 6"/></svg><span>প্রোফাইল</span></button>
     </nav>
   </section>
 

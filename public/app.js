@@ -1,8 +1,9 @@
 /**
  * Rider Team — frontend (plain JS, no build step).
- * Leaflet + OpenStreetMap (free, no key). OSRM for road routing (free, no key).
- * Backend: Firebase (Auth + Firestore). Session is Firebase Auth, persisted
- * in the browser. See firebase-api.js.
+ * Leaflet + CARTO Voyager tiles (clean, colourful; OSM standard as a
+ * toggleable fallback). OSRM for road routing and route matching
+ * (free, no key). Backend: Firebase (Auth + Firestore). Session is
+ * Firebase Auth, persisted in the browser. See firebase-api.js.
  */
 import { CONFIGURED, firebaseConfig } from './firebase-config.js';
 import { createFirebaseStore } from './firebase-adapter.js';
@@ -199,6 +200,7 @@ async function boot() {
         $('profileName').textContent = S.user.name;
         $('profileUsername').textContent = '@' + S.user.username;
         $('myUsername').textContent = '@' + S.user.username;
+        setAvatar($('profileAvatar'), S.user.name);
         fillHistoryRiders();
         return;
       } catch (e) { await sleep(1500); }
@@ -216,6 +218,7 @@ function enterApp() {
   $('profileName').textContent = S.user.name;
   $('profileUsername').textContent = '@' + S.user.username;
   $('myUsername').textContent = '@' + S.user.username;
+  setAvatar($('profileAvatar'), S.user.name);
   initMap();
   initHistoryMap();
   const today = new Date();
@@ -271,29 +274,54 @@ document.querySelectorAll('.nav-btn').forEach((b) => {
   };
 });
 
+/* ---------- map tiles ----------
+ * CARTO Voyager is the clean, colourful style; OSM standard is one tap
+ * away via the layers button on each map. */
+const VOYAGER_URL = 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png';
+const VOYAGER_ATTR = '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>';
+const OSM_URL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+const OSM_ATTR = '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
+function addBaseLayers(map) {
+  const voyager = L.tileLayer(VOYAGER_URL, { maxZoom: 19, attribution: VOYAGER_ATTR });
+  const osm = L.tileLayer(OSM_URL, { maxZoom: 19, attribution: OSM_ATTR });
+  voyager.addTo(map);
+  return { voyager, osm, current: 'voyager' };
+}
+function toggleBaseLayer(state, map) {
+  if (!state || !map) return;
+  if (state.current === 'voyager') { map.removeLayer(state.voyager); state.osm.addTo(map); state.current = 'osm'; }
+  else { map.removeLayer(state.osm); state.voyager.addTo(map); state.current = 'voyager'; }
+}
+
 /* ---------- map ---------- */
 function initMap() {
   if (S.map) return;
-  S.map = L.map('map').setView([41.9, 12.5], 13); // Rome default until GPS arrives
-  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-    maxZoom: 19,
-    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
-  }).addTo(S.map);
+  S.map = L.map('map', { zoomControl: false }).setView([41.9, 12.5], 13); // Rome default until GPS arrives
+  S.baseState = addBaseLayers(S.map);
   S.radiusCircle = L.circle([41.9, 12.5], { radius: S.radiusM, color: '#0b5fff', fillOpacity: 0.06 }).addTo(S.map);
 }
 
 function initHistoryMap() {
   if (S.historyMap) return;
-  S.historyMap = L.map('historyMap').setView([41.9, 12.5], 12);
-  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-    maxZoom: 19,
-    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
-  }).addTo(S.historyMap);
+  S.historyMap = L.map('historyMap', { zoomControl: false }).setView([41.9, 12.5], 12);
+  S.histBaseState = addBaseLayers(S.historyMap);
 }
+
+/* Floating map buttons (layers / locate / zoom) — the maps' own
+ * Leaflet zoom control is off; these are the controls. */
+$('layersBtn').onclick = () => toggleBaseLayer(S.baseState, S.map);
+$('histLayersBtn').onclick = () => toggleBaseLayer(S.histBaseState, S.historyMap);
+$('zoomInBtn').onclick = () => { if (S.map) S.map.zoomIn(); };
+$('zoomOutBtn').onclick = () => { if (S.map) S.map.zoomOut(); };
+$('histZoomInBtn').onclick = () => { if (S.historyMap) S.historyMap.zoomIn(); };
+$('histZoomOutBtn').onclick = () => { if (S.historyMap) S.historyMap.zoomOut(); };
 
 $('radiusSlider').addEventListener('input', (e) => {
   S.radiusM = Number(e.target.value);
-  $('radiusLabel').textContent = bnNum(S.radiusM) + ' মি';
+  const label = bnNum(S.radiusM) + ' মি';
+  $('radiusLabel').textContent = label;
+  const badge = $('radiusBadge');
+  if (badge) badge.textContent = label;
   if (S.radiusCircle && S.myPos) {
     S.radiusCircle.setLatLng([S.myPos.lat, S.myPos.lng]);
     S.radiusCircle.setRadius(S.radiusM);
@@ -340,8 +368,10 @@ function renderRiders() {
     const row = document.createElement('button');
     row.className = 'rider-row';
     row.type = 'button';
-    row.innerHTML = '<span><span class="status-dot ' + (moving ? 'moving' : 'stopped') + '"></span><strong>'
+    row.innerHTML = '<span class="avatar small" style="background:' + avatarColor(r.name) + '">' + escapeHtml(initials(r.name)) + '</span>'
+      + '<span class="rider-text"><strong>'
       + escapeHtml(r.name) + '</strong> ' + (r.isMe ? '(আমি)' : '') + '<br><span class="dist">'
+      + '<span class="status-dot ' + (moving ? 'moving' : 'stopped') + '"></span>'
       + label + ' • আজ ' + fmtKm(r.todayKm) + ' • ' + fmtTime(r.updatedAt) + '</span></span>'
       + '<span class="dist">' + (distKm == null ? '' : fmtKm(distKm)) + '</span>';
     row.onclick = () => openRiderCard(r);
@@ -359,6 +389,27 @@ function renderRiders() {
 
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+/* ---------- avatars ----------
+ * There are no profile photos in the system, so members get a coloured
+ * initial-letter circle (deterministic colour per name). */
+function initials(name) {
+  const parts = String(name || '').trim().split(/\s+/).filter(Boolean);
+  if (!parts.length) return '?';
+  const first = parts[0][0] || '?';
+  const last = parts.length > 1 ? (parts[parts.length - 1][0] || '') : '';
+  return (first + last).toUpperCase();
+}
+function avatarColor(name) {
+  let h = 0;
+  for (const ch of String(name || '')) h = (h * 31 + ch.codePointAt(0)) % 360;
+  return 'hsl(' + h + ', 62%, 42%)';
+}
+function setAvatar(el, name) {
+  if (!el) return;
+  el.textContent = initials(name);
+  el.style.background = avatarColor(name);
 }
 
 /* ---------- live refresh ---------- */
@@ -503,7 +554,10 @@ function setDeliveryUI(on) {
   btn.classList.toggle('off', !on);
   btn.textContent = 'ডেলিভারি: ' + (on ? 'চালু' : 'বন্ধ');
   btn.setAttribute('aria-pressed', String(on));
-  $('profileDelivery').textContent = on ? 'চালু' : 'বন্ধ';
+  const pd = $('profileDelivery');
+  pd.textContent = on ? 'চালু' : 'বন্ধ';
+  pd.classList.toggle('on', on);
+  pd.classList.toggle('off', !on);
 }
 
 $('deliveryToggle').onclick = async () => {
@@ -722,14 +776,23 @@ async function loadTeam() {
     const data = await api('/api/team', { action: 'getteamstate' });
     S.teamState = data;
     $('ownTeamName').textContent = data.ownTeam ? data.ownTeam.name : '—';
+    setAvatar($('ownTeamAvatar'), S.user.name);
     updateBadges(data.pendingCount || 0);
 
     const members = $('memberList');
     members.innerHTML = '';
-    (data.ownTeam?.members || []).forEach((m) => {
+    const memberArr = data.ownTeam?.members || [];
+    $('membersTitle').textContent = 'সদস্যরা (' + bnNum(memberArr.length) + ' জন)';
+    memberArr.forEach((m) => {
       const li = document.createElement('li');
-      li.innerHTML = '<span><strong>' + escapeHtml(m.name) + '</strong> <span class="muted">@' + escapeHtml(m.username) + '</span>'
-        + (m.username === S.user.username ? ' (মালিক — আমি)' : '') + '</span>';
+      // Online = has a fresh live location right now (getLiveTeam only
+      // returns fixes <10 min old, so presence in S.riders is the signal).
+      const online = S.riders.some((r) => r.username === m.username);
+      const isOwner = data.ownTeam && m.username === data.ownTeam.owner;
+      li.innerHTML = '<span class="member-main"><span class="avatar small' + (online ? ' online' : '') + '" style="background:' + avatarColor(m.name) + '">' + escapeHtml(initials(m.name)) + '</span>'
+        + '<span class="member-text"><strong>' + escapeHtml(m.name) + '</strong> '
+        + (isOwner ? '<span class="owner-badge">👑 মালিক</span>' : '')
+        + '<br><span class="muted">@' + escapeHtml(m.username) + '</span></span></span>';
       if (m.username !== S.user.username) {
         const btn = document.createElement('button');
         btn.className = 'btn small'; btn.type = 'button'; btn.textContent = 'সরান';
@@ -853,6 +916,59 @@ async function loadNotifs() {
 
 /* ---------- history ---------- */
 let historyLoading = false;
+let historyArrows = null; // layer group holding the direction triangles
+
+/* Snap raw GPS fixes to the roads actually travelled (OSRM match).
+ * Returns [lat, lng] pairs along the road, or null to fall back to the
+ * raw polyline. Chunked at ≤100 points per request, chunks overlapped
+ * by one point so the segments join seamlessly. */
+async function snapToRoads(points) {
+  if (!points || points.length < 2) return null;
+  try {
+    const all = [];
+    for (let i = 0; i < points.length; i += 99) {
+      const chunk = points.slice(i, Math.min(points.length, i + 100));
+      const coords = chunk.map((p) => p.lng + ',' + p.lat).join(';');
+      const res = await fetch('https://router.project-osrm.org/match/v1/driving/' + coords + '?overview=full&geometries=geojson');
+      if (!res.ok) return null;
+      const data = await res.json();
+      const g = data.matchings && data.matchings[0] && data.matchings[0].geometry;
+      if (!g || !g.coordinates || g.coordinates.length < 2) return null;
+      const pts = g.coordinates.map(([lng, lat]) => [lat, lng]);
+      if (all.length) pts.shift(); // drop the shared overlap point
+      all.push(...pts);
+    }
+    return all.length >= 2 ? all : null;
+  } catch (e) {
+    console.warn('OSRM match failed, raw polyline fallback', e);
+    return null;
+  }
+}
+
+/* Small white direction triangles along the route, rotated to the
+ * bearing of travel. Plain Leaflet divIcons — no plugin needed. */
+function addDirectionArrows(latlngs) {
+  if (!latlngs || latlngs.length < 3) return null;
+  const group = L.layerGroup();
+  const step = latlngs.length > 60 ? 15 : 8;
+  for (let i = 10; i < latlngs.length - 1; i += step) {
+    const [lat1, lng1] = latlngs[i];
+    const [lat2, lng2] = latlngs[i + 1];
+    const dLng = (lng2 - lng1) * Math.PI / 180;
+    const a1 = lat1 * Math.PI / 180, a2 = lat2 * Math.PI / 180;
+    const y = Math.sin(dLng) * Math.cos(a2);
+    const x = Math.cos(a1) * Math.sin(a2) - Math.sin(a1) * Math.cos(a2) * Math.cos(dLng);
+    const bearing = (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
+    const icon = L.divIcon({
+      className: 'route-arrow',
+      html: '<div style="transform: rotate(' + Math.round(bearing) + 'deg)">▲</div>',
+      iconSize: [14, 14], iconAnchor: [7, 7],
+    });
+    L.marker(latlngs[i], { icon, interactive: false, keyboard: false }).addTo(group);
+  }
+  return group;
+}
+
 async function loadHistory(quiet) {
   if (historyLoading) return;
   const date = $('historyDate').value;
@@ -861,10 +977,16 @@ async function loadHistory(quiet) {
   historyLoading = true;
   try {
     const data = await api('/api/history', { date, username: username || undefined });
+    const mins = (data.points && data.points.length > 1)
+      ? Math.max(0, Math.round((data.points[data.points.length - 1].ts - data.points[0].ts) / 60000)) : 0;
     $('historySummary').innerHTML =
-      '<span><strong>' + escapeHtml(data.name) + '</strong> • ' + data.date + '</span>'
-      + '<span>মোট দূরত্ব: <strong>' + fmtKm(data.totalKm) + '</strong></span>'
-      + '<span>থামা: <strong>' + bnNum(data.stopCount) + ' বার</strong> • রুট পয়েন্ট: ' + bnNum(data.pointCount) + '</span>';
+      '<div class="sum-head"><span class="avatar" style="background:' + avatarColor(data.name) + '">' + escapeHtml(initials(data.name)) + '</span>'
+      + '<span class="sum-who"><strong>' + escapeHtml(data.name) + '</strong><span class="muted">📅 ' + escapeHtml(data.date) + '</span></span>'
+      + '<span class="sum-dist"><span class="muted">মোট দূরত্ব</span><strong>' + fmtKm(data.totalKm) + '</strong></span></div>'
+      + '<div class="sum-stats"><div><span class="muted">থামা</span><strong>' + bnNum(data.stopCount) + ' বার</strong></div>'
+      + '<div><span class="muted">রুট পয়েন্ট</span><strong>' + bnNum(data.pointCount) + '</strong></div>'
+      + '<div><span class="muted">সময়</span><strong>' + bnNum(mins) + ' মিনিট</strong></div></div>'
+      + (data.stopCount === 0 ? '<div class="info-strip">ℹ️ এই দিনে ৩ মিনিটের বেশি কোনো থামা নেই।</div>' : '');
     const stops = $('stopList');
     stops.innerHTML = '';
     (data.stops || []).forEach((s) => {
@@ -873,14 +995,20 @@ async function loadHistory(quiet) {
       stops.appendChild(li);
     });
     if (!stops.children.length) stops.innerHTML = '<li class="muted">এই দিনে ৩ মিনিটের বেশি কোনো থামা নেই।</li>';
-    // Draw the day's route
+    // Draw the day's route — snapped to the roads actually travelled
+    // so the line bends along the streets instead of cutting corners.
     if (S.historyLine) S.historyMap.removeLayer(S.historyLine);
     S.historyLine = null;
+    if (historyArrows) S.historyMap.removeLayer(historyArrows);
+    historyArrows = null;
     if (S.historyStart) S.historyMap.removeLayer(S.historyStart);
     if (S.historyEnd) S.historyMap.removeLayer(S.historyEnd);
     if (data.points && data.points.length) {
-      const latlngs = data.points.map((p) => [p.lat, p.lng]);
-      S.historyLine = L.polyline(latlngs, { color: '#0b5fff', weight: 4 }).addTo(S.historyMap);
+      const snapped = await snapToRoads(data.points);
+      const latlngs = snapped || data.points.map((p) => [p.lat, p.lng]);
+      S.historyLine = L.polyline(latlngs, { color: '#0b5fff', weight: 5 }).addTo(S.historyMap);
+      historyArrows = addDirectionArrows(latlngs);
+      if (historyArrows) historyArrows.addTo(S.historyMap);
       S.historyStart = L.marker(latlngs[0]).addTo(S.historyMap).bindPopup('শুরু: ' + fmtTime(data.points[0].ts));
       S.historyEnd = L.marker(latlngs[latlngs.length - 1]).addTo(S.historyMap).bindPopup('শেষ: ' + fmtTime(data.points[data.points.length - 1].ts));
       S.historyMap.fitBounds(S.historyLine.getBounds().pad(0.2));
