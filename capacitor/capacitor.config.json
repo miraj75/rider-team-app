@@ -7,9 +7,5 @@
       "providers": ["google.com"]
     }
   },
-  "server": {
-    "cleartext": false,
-    "url": "https://rider-team-app.web.app"
-  },
-  "webDir": "www"
+  "webDir": "../public"
 }
