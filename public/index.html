@@ -216,7 +216,12 @@
           <span id="engineCountdown">—</span>
           <span id="engineBattery">—</span>
           <span id="bgStatus">ব্যাকগ্রাউন্ড: —</span>
-          <label class="saver-row"><input id="batterySaver" type="checkbox"> ব্যাটারি সেভার অন (থেমে থাকলে আপডেট বন্ধ)</label>
+          <span id="platformStatus">প্ল্যাটফর্ম: —</span>
+          <div class="saver-radio" id="batterySaverGroup" role="radiogroup" aria-label="ব্যাটারি সেভার">
+            <label class="saver-opt" data-saver-opt="on"><input type="radio" name="batterySaverMode" value="on"> অন</label>
+            <label class="saver-opt selected" data-saver-opt="off"><input type="radio" name="batterySaverMode" value="off" checked> অফ</label>
+          </div>
+          <p class="saver-hint">অন থাকলে থেমে গেলে আপডেট বন্ধ থাকে — ব্যাটারি বাঁচে।</p>
         </div>
       </div>
       <div class="card">

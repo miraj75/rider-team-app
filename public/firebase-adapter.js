@@ -15,7 +15,7 @@ import {
 } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js';
 import {
   getFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc, addDoc,
-  collection, query, where, getDocs, runTransaction, arrayUnion,
+  collection, query, where, getDocs, runTransaction, arrayUnion, arrayRemove,
 } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
 import { firebaseConfig } from './firebase-config.js';
 
@@ -103,6 +103,12 @@ export function createFirebaseStore() {
       // their notifications doc, but anyone may append to `items`).
       async union(coll, id, field, value) {
         await updateDoc(ref(coll, id), { [field]: arrayUnion(value) });
+      },
+      // Remove one exact value from an array field without reading the
+      // doc first (cancel-join cleanup: the exact notification entry
+      // was stored in my outgoing entry when the request was sent).
+      async removeFromArray(coll, id, field, value) {
+        await updateDoc(ref(coll, id), { [field]: arrayRemove(value) });
       },
       async delete(coll, id) {
         await deleteDoc(ref(coll, id));

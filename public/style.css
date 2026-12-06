@@ -137,8 +137,14 @@ input, select { width: 100%; padding: .7rem .8rem; border: 1px solid var(--borde
 .engine { margin-bottom: 12px; padding: .9rem 1rem; background: #fff; border-radius: 16px; box-shadow: var(--shadow); display: grid; gap: .25rem; font-size: .9rem; }
 /* Battery saver now lives in the Profile tab as a card — no double box. */
 .card .engine { margin: 0; padding: 0; box-shadow: none; background: transparent; }
-.saver-row { display: flex; gap: .4rem; align-items: center; font-size: .9rem; }
-.saver-row input { width: auto; }
+.saver-radio { display: flex; gap: .6rem; margin-top: .55rem; }
+.saver-opt { flex: 1; display: flex; align-items: center; justify-content: center; gap: .45rem; padding: .65rem .5rem; border: 2px solid var(--border); border-radius: 999px; font-size: 1rem; font-weight: 700; color: var(--text); background: #fff; cursor: pointer; }
+.saver-opt input { width: 1.2rem; height: 1.2rem; margin: 0; padding: 0; border: none; background: transparent; accent-color: var(--green); flex: none; }
+.saver-opt.selected[data-saver-opt="on"] { background: var(--green); border-color: var(--green); color: #fff; }
+.saver-opt.selected[data-saver-opt="on"] input { accent-color: #fff; }
+.saver-opt.selected[data-saver-opt="off"] { background: #5f6368; border-color: #5f6368; color: #fff; }
+.saver-opt.selected[data-saver-opt="off"] input { accent-color: #fff; }
+.saver-hint { color: var(--muted); font-size: .85rem; margin: .45rem 0 0; }
 .rider-marker { background: transparent; border: none; cursor: pointer; }
 /* Green presence dot on a rider's name pill while the WS room reports
  * them online (light theme, same green as the avatar online dot). */

@@ -2908,7 +2908,13 @@
           "Noto Sans Regular"
         ],
         "text-rotation-alignment": "viewport",
-        "text-size": 10
+        "text-size": 11
+      },
+      "paint": {
+        "text-color": "#3C4043",
+        "text-halo-color": "#F8F9FA",
+        "text-halo-width": 1,
+        "text-halo-blur": 0.5
       }
     },
     {
@@ -3458,6 +3464,80 @@
         "text-color": "#3C4043",
         "text-halo-color": "#F8F9FA",
         "text-halo-width": 1
+      }
+    },
+    {
+      "id": "park-name",
+      "type": "symbol",
+      "source": "openmaptiles",
+      "source-layer": "park",
+      "minzoom": 11,
+      "filter": [
+        "all",
+        [
+          "match",
+          [
+            "geometry-type"
+          ],
+          [
+            "Polygon",
+            "MultiPolygon",
+            "Point",
+            "MultiPoint"
+          ],
+          true,
+          false
+        ],
+        [
+          "match",
+          [
+            "get",
+            "class"
+          ],
+          [
+            "historic",
+            "protected_area",
+            "nature_reserve",
+            "conservation",
+            "wildlife_refuge"
+          ],
+          true,
+          false
+        ],
+        [
+          "has",
+          "name"
+        ]
+      ],
+      "layout": {
+        "text-field": [
+          "get",
+          "name"
+        ],
+        "text-font": [
+          "Noto Sans Regular"
+        ],
+        "text-max-width": 8,
+        "text-size": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          11,
+          11,
+          14,
+          12.5
+        ],
+        "symbol-sort-key": 100
+      },
+      "paint": {
+        "text-color": "#70757A",
+        "text-halo-color": "#F8F9FA",
+        "text-halo-width": 1,
+        "text-halo-blur": 0.5
       }
     },
     {
