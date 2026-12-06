@@ -1,6 +1,12 @@
 {
   "appId": "com.ciaoitaly.riderteam",
   "appName": "Rider Team",
+  "plugins": {
+    "FirebaseAuthentication": {
+      "skipNativeAuth": true,
+      "providers": ["google.com"]
+    }
+  },
   "server": {
     "cleartext": false,
     "url": "https://rider-team-app.web.app"
