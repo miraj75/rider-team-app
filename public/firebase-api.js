@@ -78,6 +78,99 @@ export function emailFor(username) {
   return username.toLowerCase() + '@riderteam.app';
 }
 
+/* ================= proximity alerts: road + direction =================
+ * A proximity alert must say MORE than the name: which road the rider
+ * is on (Nominatim reverse-geocode, free, no key) and which direction
+ * they are going (GPS heading -> Bengali 8-point compass). These are
+ * pure functions so the Node mocks can test them; the async road lookup
+ * is injected via createRiderApi(store, { geocode }) and must NEVER
+ * break or delay an alert (timeout + try/catch -> null road).
+ *
+ * The SAME text is used by the web engine, the native service and the
+ * Firestore notification doc, and the SAME notification id per teammate
+ * (proximityNotifId, Java String.hashCode-compatible) is used by the web
+ * local-notifications plugin and the native NotificationManager, so the
+ * two engines can never produce two notifications or two sounds for the
+ * same teammate — an update replaces the one already showing. */
+
+const BN_DIGITS = '০১২৩৪৫৬৭৮৯';
+export function bnDigits(n) {
+  return String(n).replace(/\d/g, (d) => BN_DIGITS[Number(d)]);
+}
+
+const COMPASS_BN = ['উত্তর', 'উত্তর-পূর্ব', 'পূর্ব', 'দক্ষিণ-পূর্ব', 'দক্ষিণ', 'দক্ষিণ-পশ্চিম', 'পশ্চিম', 'উত্তর-পশ্চিম'];
+export function compassBn(heading) {
+  if (heading == null || !Number.isFinite(Number(heading))) return null;
+  const h = ((Number(heading) % 360) + 360) % 360;
+  return COMPASS_BN[Math.floor((h + 22.5) / 45) % 8];
+}
+
+/** Direction sentence for a rider: compass direction while moving, "দাঁড়িয়ে আছে" when still. */
+export function directionText(speed, heading) {
+  const s = Number(speed);
+  const h = Number(heading);
+  if (heading == null || !Number.isFinite(s) || s < 0.5 || !Number.isFinite(h)) return 'দাঁড়িয়ে আছে';
+  return compassBn(h) + ' দিকে যাচ্ছে';
+}
+
+/** Full proximity alert text. Example: "Raj তোমার কাছে আছে (৩০৬ মি) • Via Casilina-তে • উত্তর দিকে যাচ্ছে". */
+export function formatNearbyAlert(name, distanceM, road, speed, heading) {
+  let text = name + ' তোমার কাছে আছে (' + bnDigits(Math.round(distanceM)) + ' মি)';
+  if (road) text += ' • ' + road + '-তে';
+  text += ' • ' + directionText(speed, heading);
+  return text;
+}
+
+/** Stable system-notification id per teammate uid — identical to the
+ * Java side (String.hashCode, 31*h + char), so web and native updates
+ * replace the same notification instead of stacking two of them. */
+export function proximityNotifId(uid) {
+  let h = 0;
+  const s = String(uid || '');
+  for (let i = 0; i < s.length; i++) h = (Math.imul(31, h) + s.charCodeAt(i)) | 0;
+  return 3000 + ((h & 0x7fffffff) % 100000);
+}
+
+/** Nominatim reverse-geocoder (free, no key) with a 5-minute cache keyed
+ * by coordinates rounded to ~100 m. Returns the road name (+ suburb) or
+ * null on any failure/timeout — never throws. The User-Agent header is
+ * ignored by browsers (forbidden header) but honoured by server-side
+ * fetch; the Referer/Origin the browser sends satisfies the policy. */
+export function createNominatimGeocoder(fetchFn) {
+  const fetchImpl = fetchFn || globalThis.fetch;
+  const cache = new Map(); // key -> { road, at }
+  return async function geocodeRoad(lat, lng) {
+    if (!Number.isFinite(Number(lat)) || !Number.isFinite(Number(lng))) return null;
+    const key = Number(lat).toFixed(3) + ',' + Number(lng).toFixed(3);
+    const hit = cache.get(key);
+    if (hit && Date.now() - hit.at < 5 * 60 * 1000) return hit.road;
+    let road = null;
+    try {
+      const ctrl = new AbortController();
+      const to = setTimeout(() => ctrl.abort(), 5000);
+      let res;
+      try {
+        res = await fetchImpl(
+          'https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=' + lat + '&lon=' + lng + '&zoom=18&addressdetails=1',
+          { signal: ctrl.signal, headers: { 'User-Agent': 'RiderTeam/1.0 (rider-team-app)', Accept: 'application/json' } },
+        );
+      } finally { clearTimeout(to); }
+      if (res && res.ok) {
+        const data = await res.json();
+        const a = data && data.address;
+        if (a) {
+          const parts = [];
+          if (a.road) parts.push(a.road);
+          if (a.suburb && a.suburb !== a.road) parts.push(a.suburb);
+          road = parts.length ? parts.join(', ') : null;
+        }
+      }
+    } catch (e) { road = null; }
+    cache.set(key, { road, at: Date.now() });
+    return road;
+  };
+}
+
 function err(message, status) {
   const e = new Error(message);
   if (status) e.status = status;
@@ -116,9 +209,18 @@ function computeStops(points) {
   return stops;
 }
 
-export function createRiderApi(store) {
+export function createRiderApi(store, opts = {}) {
   const db = store.db;
   const auth = store.auth;
+
+  // Road lookup for proximity alerts (injected; the browser passes a
+  // Nominatim geocoder, the Node mocks pass a stub or nothing). Any
+  // failure degrades to a road-less alert — never throws.
+  const injectedGeocode = (opts && typeof opts.geocode === 'function') ? opts.geocode : null;
+  async function geocodeRoad(lat, lng) {
+    if (!injectedGeocode) return null;
+    try { return await injectedGeocode(lat, lng); } catch (e) { return null; }
+  }
 
   async function me() {
     const uid = auth.currentUid();
@@ -193,6 +295,26 @@ export function createRiderApi(store) {
 
   /* ================= auth ================= */
 
+  // Shared profile creation (username claim + user doc + own team +
+  // notifications), used by password signup AND by the one-time Google
+  // username setup. The transaction makes the username claim atomic:
+  // two users racing for the same name cannot both win.
+  async function createProfileDocs(tx, uid, username, name) {
+    const existing = await tx.get('usernames', username);
+    if (existing) throw err('এই ইউজারনেমটি ইতিমধ্যে নেওয়া হয়েছে।', 409);
+    const now = Date.now();
+    await tx.set('usernames', username, { uid, username, name, createdAt: now });
+    await tx.set('users', uid, {
+      username, name, createdAt: now, teams: [uid], outgoing: [],
+    });
+    await tx.set('teams', uid, {
+      ownerUid: uid, ownerUsername: username,
+      name: name + ' এর টিম', members: [uid], requests: [], createdAt: now,
+    });
+    await tx.set('notifications', uid, { items: [] });
+    return now;
+  }
+
   async function signup({ name, username, password }) {
     name = (name || '').trim();
     username = (username || '').trim().toLowerCase();
@@ -216,20 +338,7 @@ export function createRiderApi(store) {
       throw err('সাইন আপ করা যায়নি। আবার চেষ্টা করুন।', 400);
     }
     try {
-      await db.transaction(async (tx) => {
-        const existing = await tx.get('usernames', username);
-        if (existing) throw err('এই ইউজারনেমটি ইতিমধ্যে নেওয়া হয়েছে।', 409);
-        const now = Date.now();
-        await tx.set('usernames', username, { uid, username, name, createdAt: now });
-        await tx.set('users', uid, {
-          username, name, createdAt: now, teams: [uid], outgoing: [],
-        });
-        await tx.set('teams', uid, {
-          ownerUid: uid, ownerUsername: username,
-          name: name + ' এর টিম', members: [uid], requests: [], createdAt: now,
-        });
-        await tx.set('notifications', uid, { items: [] });
-      });
+      await db.transaction((tx) => createProfileDocs(tx, uid, username, name));
     } catch (e) {
       if (e && e.status === 409) {
         try { await auth.deleteAccount(uid); } catch (_cleanup) { /* best effort */ }
@@ -265,6 +374,74 @@ export function createRiderApi(store) {
       ok: true, user: publicUser(user),
       team: team ? { owner: team.ownerUsername, name: team.name } : null,
     };
+  }
+
+  /* ================= Google sign-in =================
+   * The Google account already exists in Firebase Auth (created by the
+   * Google credential); only the Rider Team profile is missing. The
+   * username is set ONCE here and can never be edited afterwards —
+   * there is no API that changes it, and the Firestore rules reject
+   * any users-doc update that touches `username`. */
+
+  // Google usernames are lowercase letters + digits only, 3–20 chars
+  // (stricter than the password-signup rule, which also allows _ and .).
+  function isGoogleUsername(u) {
+    return typeof u === 'string' && /^[a-z0-9]{3,20}$/.test(u);
+  }
+
+  async function hasProfile() {
+    const uid = auth.currentUid();
+    if (!uid) return { ok: true, hasProfile: false };
+    const u = await db.get('users', uid);
+    return { ok: true, hasProfile: !!u };
+  }
+
+  async function getGooglePrefill() {
+    const info = (typeof auth.currentUserInfo === 'function') ? auth.currentUserInfo() : null;
+    return { ok: true, displayName: info ? info.displayName : null, email: info ? info.email : null };
+  }
+
+  async function checkUsername(username) {
+    username = (username || '').trim().toLowerCase();
+    if (!isGoogleUsername(username)) {
+      return { ok: true, available: false, reason: 'format' };
+    }
+    const taken = await db.get('usernames', username);
+    return { ok: true, available: !taken, reason: taken ? 'taken' : null };
+  }
+
+  async function completeGoogleProfile({ name, username }) {
+    const uid = auth.currentUid();
+    if (!uid) throw err('অনুগ্রহ করে আবার লগ ইন করুন।', 401);
+    const existing = await db.get('users', uid);
+    if (existing) throw err('ইউজারনেম ইতিমধ্যে সেট করা হয়েছে।', 409);
+    name = (name || '').trim();
+    username = (username || '').trim().toLowerCase();
+    if (!name) throw err('নাম দিন।', 400);
+    if (!isGoogleUsername(username)) {
+      throw err('ইউজারনেম ৩–২০ অক্ষর হতে হবে — শুধু ছোট হাতের অক্ষর (a–z) ও সংখ্যা (0–9)।', 400);
+    }
+    const taken = await db.get('usernames', username);
+    if (taken) throw err('এই ইউজারনেমটি ইতিমধ্যে নেওয়া হয়েছে।', 409);
+    await db.transaction((tx) => createProfileDocs(tx, uid, username, name));
+    const user = await db.get('users', uid);
+    return { ok: true, user: publicUser(user) };
+  }
+
+  async function signInWithGoogleCredential(idToken) {
+    if (!idToken) throw err('Google লগইন সম্পূর্ণ হয়নি। আবার চেষ্টা করুন।', 400);
+    const { uid } = await auth.signInWithGoogleCredential(idToken);
+    return { ok: true, uid };
+  }
+
+  async function signInWithGoogleRedirect() {
+    await auth.signInWithGoogleRedirect();
+    return { ok: true };
+  }
+
+  async function handleGoogleRedirect() {
+    if (typeof auth.handleGoogleRedirect === 'function') await auth.handleGoogleRedirect();
+    return { ok: true };
   }
 
   /* ================= teams ================= */
@@ -394,7 +571,7 @@ export function createRiderApi(store) {
 
   /* ================= location ================= */
 
-  async function updateLocation({ lat, lng, accuracy, speed, deliveryOn, alertRadius }) {
+  async function updateLocation({ lat, lng, accuracy, speed, heading: bodyHeading, deliveryOn, alertRadius }) {
     const user = await requireMe();
     lat = Number(lat); lng = Number(lng);
     if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
@@ -404,10 +581,12 @@ export function createRiderApi(store) {
     const now = Date.now();
     const date = todayStr();
     const sharedWith = [...await myTeamUids(user)];
+    const heading = bodyHeading == null ? null
+      : (Number.isFinite(Number(bodyHeading)) ? Number(bodyHeading) : null);
     const loc = {
       uid: user.uid, username: user.username, lat, lng,
       accuracy: Number(accuracy) || null, speed: Number(speed) || null,
-      deliveryOn, updatedAt: now, sharedWith,
+      heading, deliveryOn, updatedAt: now, sharedWith,
     };
     await db.set('locations', user.uid, loc);
     const trackId = user.uid + '_' + date;
@@ -441,20 +620,38 @@ export function createRiderApi(store) {
         const dKm = haversineKm(lat, lng, oLoc.lat, oLoc.lng);
         if (dKm * 1000 <= radiusM) {
           const otherUser = await db.get('users', otherUid);
-          nearby.push({ username: oLoc.username, name: otherUser ? otherUser.name : oLoc.username, distanceM: Math.round(dKm * 1000) });
-          for (const [whoUid, whomUid, whomName] of [
-            [user.uid, otherUid, otherUser ? otherUser.name : oLoc.username],
-            [otherUid, user.uid, user.name],
-          ]) {
-            const key = whomUid + '>' + whoUid;
-            const lastAlert = nearbyAlertAt.get(key) || 0;
-            if (now - lastAlert < ALERT_COOLDOWN_MS) continue;
-            nearbyAlertAt.set(key, now);
-            await pushNotif(whoUid, {
-              type: 'nearby', from: whomUid === user.uid ? user.username : oLoc.username,
-              text: whomName + ' তোমার কাছে আছে',
+          const mateName = otherUser ? otherUser.name : oLoc.username;
+          const distM = Math.round(dKm * 1000);
+          // Cooldown FIRST, geocode only if an alert will actually fire —
+          // otherwise every fix would burn a Nominatim call for nothing.
+          // text is null while cooling down, so the client toasts / sounds
+          // at most once per 5 min per teammate (sound ONCE).
+          const keyMe = otherUid + '>' + user.uid; // alert to me, about the mate
+          const keyMate = user.uid + '>' + otherUid; // alert to the mate, about me
+          const fireMe = now - (nearbyAlertAt.get(keyMe) || 0) >= ALERT_COOLDOWN_MS;
+          const fireMate = now - (nearbyAlertAt.get(keyMate) || 0) >= ALERT_COOLDOWN_MS;
+          let textForMe = null;
+          if (fireMe) {
+            const roadMate = await geocodeRoad(oLoc.lat, oLoc.lng);
+            textForMe = formatNearbyAlert(mateName, distM, roadMate, oLoc.speed, oLoc.heading);
+            nearbyAlertAt.set(keyMe, now);
+            await pushNotif(user.uid, {
+              type: 'nearby', from: oLoc.username, text: textForMe,
             });
           }
+          if (fireMate) {
+            const roadMe = await geocodeRoad(lat, lng);
+            const textForMate = formatNearbyAlert(user.name, distM, roadMe, loc.speed, loc.heading);
+            nearbyAlertAt.set(keyMate, now);
+            await pushNotif(otherUid, {
+              type: 'nearby', from: user.username, text: textForMate,
+            });
+          }
+          nearby.push({
+            uid: otherUid, username: oLoc.username, name: mateName, distanceM: distM,
+            lat: oLoc.lat, lng: oLoc.lng, speed: oLoc.speed ?? null, heading: oLoc.heading ?? null,
+            text: textForMe,
+          });
         }
       }
     }
@@ -472,10 +669,10 @@ export function createRiderApi(store) {
       if (!loc || !loc.deliveryOn || now - loc.updatedAt > LIVE_MAX_AGE_MS) continue;
       const uDoc = await db.get('users', uid);
       riders.push({
-        username: loc.username,
+        uid: loc.uid, username: loc.username,
         name: uDoc ? uDoc.name : loc.username,
         lat: loc.lat, lng: loc.lng,
-        accuracy: loc.accuracy, speed: loc.speed,
+        accuracy: loc.accuracy, speed: loc.speed, heading: loc.heading ?? null,
         updatedAt: loc.updatedAt,
         isMe: uid === user.uid,
         todayKm: await trackTotalKm(uid, date),
@@ -543,10 +740,15 @@ export function createRiderApi(store) {
 
   return {
     signup, login, logout, session,
+    hasProfile, getGooglePrefill, checkUsername, completeGoogleProfile,
+    signInWithGoogleCredential, signInWithGoogleRedirect, handleGoogleRedirect,
     getTeamState, renameTeam, removeMember, leaveTeam,
     requestJoinByUsername, respondToRequest,
     updateLocation, getLiveTeam, getHistory,
     getNotifications, markNotificationsRead,
+    // Road lookup for the client-side proximity toast (same Nominatim
+    // geocoder the server path uses; null when no geocoder was injected).
+    geocodeRoad,
     onAuthChange: auth.onAuthChange,
     currentUid: auth.currentUid,
     // May be undefined on stores without token support (e.g. the Node

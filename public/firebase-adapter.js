@@ -10,7 +10,8 @@ import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/fireba
 import {
   getAuth, createUserWithEmailAndPassword, signInWithEmailAndPassword,
   signOut, onAuthStateChanged, deleteUser, setPersistence,
-  browserLocalPersistence,
+  browserLocalPersistence, GoogleAuthProvider, signInWithCredential,
+  signInWithRedirect, getRedirectResult,
 } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js';
 import {
   getFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc, addDoc,
@@ -53,6 +54,27 @@ export function createFirebaseStore() {
       },
       currentUid() {
         return auth.currentUser ? auth.currentUser.uid : null;
+      },
+      currentUserInfo() {
+        const u = auth.currentUser;
+        return u ? { uid: u.uid, displayName: u.displayName, email: u.email } : null;
+      },
+      // Google sign-in: the native plugin (Android) hands us the Google
+      // ID token; the JS SDK signs in with it. On the web there is no
+      // native plugin, so the redirect flow is used instead.
+      async signInWithGoogleCredential(idToken) {
+        const cred = GoogleAuthProvider.credential(idToken);
+        const result = await signInWithCredential(auth, cred);
+        return { uid: result.user.uid };
+      },
+      async signInWithGoogleRedirect() {
+        await signInWithRedirect(auth, new GoogleAuthProvider());
+      },
+      async handleGoogleRedirect() {
+        try {
+          const result = await getRedirectResult(auth);
+          return { uid: result && result.user ? result.user.uid : null };
+        } catch (e) { return { uid: null }; }
       },
       // Tokens for the native background service: it talks to Firestore
       // REST directly, so it needs the user's ID token + refresh token.

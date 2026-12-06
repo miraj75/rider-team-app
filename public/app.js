@@ -1,15 +1,16 @@
 /**
  * Rider Team — frontend (plain JS, no build step).
- * Leaflet + CARTO Voyager tiles (clean, colourful; OSM standard as a
- * toggleable fallback). OSRM for road routing and route matching
- * (free, no key). Backend: Firebase (Auth + Firestore). Session is
- * Firebase Auth, persisted in the browser. See firebase-api.js.
+ * MapLibre GL JS + OpenFreeMap vector tiles with a custom light style
+ * (public/positron-custom.json — Google-Maps-like colours, light theme
+ * only). OSRM for road routing and route matching (free, no key).
+ * Backend: Firebase (Auth + Firestore). Session is Firebase Auth,
+ * persisted in the browser. See firebase-api.js.
  */
 import { CONFIGURED, firebaseConfig } from './firebase-config.js';
 import { createFirebaseStore } from './firebase-adapter.js';
-import { createRiderApi } from './firebase-api.js';
+import { createRiderApi, createNominatimGeocoder, formatNearbyAlert, proximityNotifId } from './firebase-api.js';
 
-const API = createRiderApi(createFirebaseStore());
+const API = createRiderApi(createFirebaseStore(), { geocode: createNominatimGeocoder() });
 'use strict';
 
 /* ---------- state ---------- */
@@ -22,9 +23,11 @@ const S = {
   myPos: null,          // { lat, lng, speed, ts, accuracy }
   lastSent: null,       // last fix sent to server
   riders: [],           // live teammates from getliveteam
-  markers: {},          // username -> Leaflet marker
-  routeLine: null,
-  historyLine: null,
+  markers: {},          // username -> MapLibre Marker
+  navCoords: null,      // live nav route as [[lat, lng], ...] (re-applied after a style change)
+  histCoords: null,     // today's route as [[lat, lng], ...] (re-applied after a style change)
+  baseState: null,      // live map style state { current: 'custom' | 'bright' }
+  histBaseState: null,  // history map style state
   nav: null,            // { target, targetName, route, distKm, etaMin }
   navWatch: null,
   engine: { mode: 'বন্ধ — ট্র্যাকিং অফ', intervalMs: 0, nextInSec: 0, batteryPerHour: 0 },
@@ -37,6 +40,16 @@ const S = {
   map: null,
   historyMap: null,
   teamState: null,
+  follow: true,         // camera follows the rider until a manual drag
+  serverPos: null,      // my location from the server (native service), { lat, lng, accuracy, speed, ts }
+  lastPos: null,        // last-known real position saved on this phone
+  gpsDenied: false,
+  _gpsWatchdog: null,
+  headingMarker: null,  // direction arrow marker (only while moving)
+  myDotMarker: null,    // own blue dot — DOM marker (see ensureMyDotMarker)
+  _dotAdded: false,
+  _lnPlugin: null,      // @capacitor/local-notifications plugin (Android only)
+  _sysNotifAt: null,    // Map uid -> ts of last system notification (sound once per 5 min)
 };
 
 const $ = (id) => document.getElementById(id);
@@ -53,6 +66,85 @@ function toast(msg, ms) {
   t._h = setTimeout(() => t.classList.add('hidden'), ms || 4000);
 }
 
+/* ---------- system notifications (phone shade) for proximity alerts ----------
+ * A proximity alert must reach the PHONE as a real system notification
+ * (with sound), not only as an in-app toast — and it must say which road
+ * the teammate is on and which direction they are going. The web engine
+ * posts it while the app is open (via @capacitor/local-notifications);
+ * the native foreground service posts the same text while the app is
+ * closed/locked (see RiderLocationService). Both use the SAME
+ * notification id per teammate (proximityNotifId, from the uid hash),
+ * so the two engines can never stack two notifications or two sounds
+ * for the same teammate — an update replaces the one already showing.
+ * Everything here is guarded: no plugin / no permission / old APK ->
+ * toast only, never a crash, never blocking delivery tracking. */
+function localNotifsPlugin() {
+  try {
+    if (typeof window === 'undefined' || !window.Capacitor) return null;
+    const Cap = window.Capacitor;
+    if (typeof Cap.isNativePlatform !== 'function' || !Cap.isNativePlatform()) return null;
+    if (typeof Cap.registerPlugin !== 'function') return null;
+    if (!S._lnPlugin) {
+      S._lnPlugin = Cap.registerPlugin('LocalNotifications', {
+        web: () => ({
+          schedule: async () => ({}),
+          requestPermissions: async () => ({ display: 'denied' }),
+        }),
+      });
+    }
+    return S._lnPlugin;
+  } catch (e) { return null; }
+}
+
+/** Post a proximity alert to the system shade. Sound ONCE per teammate
+ * per 5 min (client-side cooldown, same window as the server cooldown). */
+async function postProximityNotification(subjectUid, text) {
+  try {
+    const key = String(subjectUid || '');
+    if (!key) return;
+    const now = Date.now();
+    if (!S._sysNotifAt) S._sysNotifAt = new Map();
+    const last = S._sysNotifAt.get(key) || 0;
+    if (now - last < 5 * 60 * 1000) return;
+    const plugin = localNotifsPlugin();
+    if (!plugin || typeof plugin.schedule !== 'function') return; // toast only
+    await plugin.schedule({
+      notifications: [{
+        id: proximityNotifId(key),
+        title: 'Rider Team',
+        body: text,
+        sound: 'default',
+        autoCancel: true,
+      }],
+    });
+    S._sysNotifAt.set(key, now);
+  } catch (e) { console.warn('system notification failed', e); }
+}
+
+/** Android 13+ needs POST_NOTIFICATIONS at runtime. Ask once when
+ * Delivery turns on; a denial only means toasts, never a block. */
+async function requestNotifPermission() {
+  try {
+    const plugin = localNotifsPlugin();
+    if (!plugin || typeof plugin.requestPermissions !== 'function') return false;
+    const res = await plugin.requestPermissions();
+    return !!(res && (res.display === 'granted' || res.granted === true));
+  } catch (e) { console.warn('notification permission request failed', e); return false; }
+}
+
+/** Enriched proximity alert for the client-side (refreshLive) path:
+ * road via Nominatim + heading -> Bengali compass, then toast + system
+ * notification. A failed lookup falls back to name + distance. */
+async function fireProximityAlert(mate, distanceM) {
+  let text = mate.name + ' তোমার কাছে আছে (' + distanceM + ' মি)';
+  try {
+    const road = (typeof API.geocodeRoad === 'function') ? await API.geocodeRoad(mate.lat, mate.lng) : null;
+    text = formatNearbyAlert(mate.name, distanceM, road, mate.speed, mate.heading);
+  } catch (e) { /* fallback text above */ }
+  toast('⚠️ ' + text);
+  postProximityNotification(mate.uid || mate.username, text);
+}
+
 /* ---------- API (Firebase — same calls, same shapes as the old /api/*) ---------- */
 async function api(path, body, method) {
   const a = body && body.action;
@@ -62,7 +154,16 @@ async function api(path, body, method) {
     else if (path === '/api/login') data = await API.login(body);
     else if (path === '/api/logout') data = await API.logout();
     else if (path === '/api/session') data = await API.session();
-    else if (path === '/api/team') {
+    else if (path === '/api/google') {
+      if (a === 'prefill') data = await API.getGooglePrefill();
+      else if (a === 'hasprofile') data = await API.hasProfile();
+      else if (a === 'checkusername') data = await API.checkUsername(body.username);
+      else if (a === 'completeprofile') data = await API.completeGoogleProfile(body);
+      else if (a === 'credential') data = await API.signInWithGoogleCredential(body.idToken);
+      else if (a === 'redirect') data = await API.signInWithGoogleRedirect();
+      else if (a === 'redirectresult') data = await API.handleGoogleRedirect();
+      else throw new Error('অজানা action।');
+    } else if (path === '/api/team') {
       if (a === 'getteamstate') data = await API.getTeamState();
       else if (a === 'renameteam') data = await API.renameTeam(body.name);
       else if (a === 'removemember') data = await API.removeMember(body.member);
@@ -161,8 +262,137 @@ function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 function showView(which) {
   $('loadingView').classList.toggle('hidden', which !== 'loading');
   $('authView').classList.toggle('hidden', which !== 'auth');
+  $('setupView').classList.toggle('hidden', which !== 'setup');
   $('mainView').classList.toggle('hidden', which !== 'main');
 }
+
+/* ---------- Google sign-in + one-time username ----------
+ * Android (native plugin): the plugin signs in with Google natively
+ * (skipNativeAuth — it does NOT sign into native Firebase Auth) and
+ * returns the Google ID token; the JS SDK signs in with that token.
+ * Web/desktop (no plugin): the redirect flow. Either way the user
+ * lands in Firebase Auth — then, if the Rider Team profile does not
+ * exist yet, they must pick a username ONCE before entering. The
+ * username can never be changed afterwards (no UI, no API, rules). */
+function nativeGooglePlugin() {
+  try {
+    if (typeof window !== 'undefined' && window.Capacitor
+      && typeof window.Capacitor.isNativePlatform === 'function'
+      && window.Capacitor.isNativePlatform()) {
+      return (window.Capacitor.Plugins && window.Capacitor.Plugins.FirebaseAuthentication) || null;
+    }
+  } catch (e) { /* no Capacitor — web fallback below */ }
+  return null;
+}
+
+$('googleBtn').onclick = async () => {
+  const btn = $('googleBtn');
+  btn.disabled = true;
+  $('authError').classList.add('hidden');
+  try {
+    const plugin = nativeGooglePlugin();
+    if (plugin) {
+      const result = await plugin.signInWithGoogle();
+      const idToken = result && result.credential && result.credential.idToken;
+      if (!idToken) throw new Error('Google লগইন থেকে টোকেন পাওয়া যায়নি।');
+      await api('/api/google', { action: 'credential', idToken });
+    } else if (typeof window !== 'undefined' && window.Capacitor
+      && typeof window.Capacitor.isNativePlatform === 'function' && window.Capacitor.isNativePlatform()) {
+      // Old APK without the native Google plugin: the redirect flow is
+      // blocked by Google inside an app WebView, so don't send the user
+      // into a dead end — the new APK brings native Gmail login.
+      throw new Error('Gmail লগইন নতুন APK-তে আসছে — আপাতত ইউজারনেম দিয়ে লগইন করুন।');
+    } else {
+      // Web/desktop: redirect flow — the page reloads into Google,
+      // and boot() picks the sign-in up on return.
+      await api('/api/google', { action: 'redirect' });
+      return;
+    }
+    await afterGoogleSignIn();
+  } catch (err) {
+    $('authError').textContent = err.message || 'Google লগইন করা যায়নি। আবার চেষ্টা করুন।';
+    $('authError').classList.remove('hidden');
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+async function afterGoogleSignIn() {
+  // Signed in via Google — but the Rider Team profile may not exist yet.
+  let has;
+  try {
+    has = await api('/api/google', { action: 'hasprofile' });
+  } catch (e) {
+    $('authError').textContent = e.message;
+    $('authError').classList.remove('hidden');
+    return;
+  }
+  if (has.hasProfile) {
+    const data = await API.session();
+    S.user = data.user;
+    cacheProfile(data.user);
+    enterApp();
+  } else {
+    let prefill = { displayName: null };
+    try { prefill = await api('/api/google', { action: 'prefill' }); } catch (e) { /* name stays empty */ }
+    showUsernameSetup(prefill.displayName);
+  }
+}
+
+function showUsernameSetup(displayName) {
+  showView('setup');
+  if (displayName) $('setupNameInput').value = displayName;
+  $('setupUsernameInput').value = '';
+  $('setupAvail').textContent = '';
+  $('setupAvail').className = 'avail';
+  $('setupError').classList.add('hidden');
+  $('setupUsernameInput').focus();
+}
+
+let setupCheckTimer = null;
+$('setupUsernameInput').addEventListener('input', () => {
+  const el = $('setupAvail');
+  clearTimeout(setupCheckTimer);
+  const v = $('setupUsernameInput').value.trim().toLowerCase();
+  if (!v) { el.textContent = ''; el.className = 'avail'; return; }
+  if (!/^[a-z0-9]{3,20}$/.test(v)) {
+    el.textContent = '❌ ৩–২০ অক্ষর — শুধু ছোট হাতের অক্ষর (a–z) ও সংখ্যা (0–9)';
+    el.className = 'avail bad';
+    return;
+  }
+  el.textContent = 'যাচাই করা হচ্ছে…';
+  el.className = 'avail';
+  setupCheckTimer = setTimeout(async () => {
+    try {
+      const r = await api('/api/google', { action: 'checkusername', username: v });
+      if ($('setupUsernameInput').value.trim().toLowerCase() !== v) return;
+      el.textContent = r.available ? '✅ এই ইউজারনেমটি নেওয়া যাবে' : '❌ এই ইউজারনেমটি ইতিমধ্যে নেওয়া হয়েছে';
+      el.className = 'avail ' + (r.available ? 'ok' : 'bad');
+    } catch (e) { el.textContent = ''; el.className = 'avail'; }
+  }, 400);
+});
+
+$('setupForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const btn = $('setupSubmit');
+  btn.disabled = true;
+  $('setupError').classList.add('hidden');
+  try {
+    const data = await api('/api/google', {
+      action: 'completeprofile',
+      username: $('setupUsernameInput').value.trim(),
+      name: $('setupNameInput').value.trim(),
+    });
+    cacheProfile(data.user);
+    // Clean re-entry: boot() restores from the fresh cache and enters.
+    location.reload();
+  } catch (err) {
+    $('setupError').textContent = err.message;
+    $('setupError').classList.remove('hidden');
+  } finally {
+    btn.disabled = false;
+  }
+});
 
 async function boot() {
   setAuthMode('login');
@@ -175,6 +405,10 @@ async function boot() {
   }
   let resolved = false;
   const timer = setTimeout(() => { if (!resolved && !S.entered) showView('auth'); }, 8000);
+  // Web Google sign-in returns here via redirect — pick the result up
+  // (no-op when there was no redirect); the auth listener below does
+  // the actual entry.
+  try { await api('/api/google', { action: 'redirectresult' }); } catch (e) { /* ignore */ }
   API.onAuthChange(async (uid) => {
     if (!uid) {
       // Signed out (or no session): show the login form.
@@ -184,9 +418,27 @@ async function boot() {
       return;
     }
     if (S.entered) return;
+    // First run for this account (no cached profile): a Google user
+    // lands here with an Auth account but no Rider Team profile yet —
+    // send them to the one-time username setup instead of entering
+    // with an empty profile. A failed check (offline) falls through
+    // to the normal cached entry below.
+    const cached = readCachedProfile();
+    if (!cached || cached.uid !== uid) {
+      try {
+        const has = await API.hasProfile();
+        if (has && !has.hasProfile) {
+          let prefill = { displayName: null };
+          try { prefill = await API.getGooglePrefill(); } catch (e) { /* name stays empty */ }
+          resolved = true;
+          clearTimeout(timer);
+          showUsernameSetup(prefill.displayName);
+          return;
+        }
+      } catch (e) { /* offline — fall through to cached entry */ }
+    }
     // Enter immediately from the cached profile — never block entry on
     // the network session read.
-    const cached = readCachedProfile();
     S.user = (cached && cached.uid === uid) ? cached : { uid, name: 'রাইডার', username: '' };
     enterApp();
     resolved = true;
@@ -205,8 +457,22 @@ async function boot() {
         return;
       } catch (e) { await sleep(1500); }
     }
-    // Session never came back (offline?) — stay in the app with the
-    // cached profile; live/team loads retry on their own timers.
+    // Session never came back. If the profile genuinely does not exist
+    // (Google user who closed the app mid-setup), send them to the
+    // one-time username setup; if the check itself fails (offline),
+    // stay in the app with the cached profile.
+    try {
+      const has = await API.hasProfile();
+      if (has && !has.hasProfile) {
+        let prefill = { displayName: null };
+        try { prefill = await API.getGooglePrefill(); } catch (e) { /* name stays empty */ }
+        S.entered = false;
+        clearInterval(S.liveTimer); clearInterval(S.notifTimer);
+        showUsernameSetup(prefill.displayName);
+      }
+    } catch (e) { /* offline — stay in the app */ }
+    // Otherwise (offline?) — stay in the app with the cached profile;
+    // live/team loads retry on their own timers.
   });
 }
 
@@ -219,8 +485,15 @@ function enterApp() {
   $('profileUsername').textContent = '@' + S.user.username;
   $('myUsername').textContent = '@' + S.user.username;
   setAvatar($('profileAvatar'), S.user.name);
+  S.lastPos = loadLastPos();
   initMap();
   initHistoryMap();
+  // The map tab is a flex column now — tell MapLibre its real size once
+  // laid out, so no half-rendered map or white gap can survive.
+  setTimeout(() => {
+    if (S.map) S.map.resize();
+    if (S.historyMap) S.historyMap.resize();
+  }, 100);
   const today = new Date();
   $('historyDate').value = today.toISOString().slice(0, 10);
   loadTeam();
@@ -268,49 +541,376 @@ document.querySelectorAll('.nav-btn').forEach((b) => {
     b.classList.add('active');
     document.querySelectorAll('.tab-page').forEach((p) => p.classList.remove('active'));
     $('tab-' + b.dataset.tab).classList.add('active');
-    if (b.dataset.tab === 'map' && S.map) setTimeout(() => S.map.invalidateSize(), 50);
-    if (b.dataset.tab === 'history' && S.historyMap) { setTimeout(() => S.historyMap.invalidateSize(), 50); fillHistoryRiders(); loadHistory(true); }
+    if (b.dataset.tab === 'map' && S.map) setTimeout(() => S.map.resize(), 50);
+    if (b.dataset.tab === 'history' && S.historyMap) {
+      setTimeout(() => {
+        S.historyMap.resize();
+        // Show the last loaded route immediately (already fitted) —
+        // the fresh load below still re-snaps + re-fits after the OSRM
+        // round trip, but the user must not stare at a wrong camera
+        // while that takes ~1–2 s.
+        if (S.histCoords && S.histCoords.length > 1) {
+          ensureHistoryOverlays(S.historyMap);
+          setHistoryRoute(S.histCoords);
+          fitHistoryToRoute();
+        }
+      }, 150);
+      fillHistoryRiders();
+      loadHistory(true);
+    }
     if (b.dataset.tab === 'team') loadTeam();
   };
 });
 
-/* ---------- map tiles ----------
- * CARTO Voyager is the clean, colourful style; OSM standard is one tap
- * away via the layers button on each map. */
-const VOYAGER_URL = 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png';
-const VOYAGER_ATTR = '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>';
-const OSM_URL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
-const OSM_ATTR = '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
-function addBaseLayers(map) {
-  const voyager = L.tileLayer(VOYAGER_URL, { maxZoom: 19, attribution: VOYAGER_ATTR });
-  const osm = L.tileLayer(OSM_URL, { maxZoom: 19, attribution: OSM_ATTR });
-  voyager.addTo(map);
-  return { voyager, osm, current: 'voyager' };
+/* Window resize / rotation changes the flex-sized map — re-measure. */
+window.addEventListener('resize', () => {
+  if (S.map) S.map.resize();
+  if (S.historyMap) S.historyMap.resize();
+});
+
+/* ---------- map engine: MapLibre GL JS + OpenFreeMap vector tiles ----------
+ * The map is a vector map, not raster tiles: the style is a real
+ * MapLibre Style JSON (public/positron-custom.json) built from
+ * OpenFreeMap's Positron with the user's exact light colour table
+ * (background #F8F9FA, primary #FDE293, motorway/trunk #F9AB00,
+ * secondary #EDEFF1, local roads #FFFFFF, parks #DDF3E2, forests
+ * #C8EFD2, water #AECBFA, labels #3C4043 — see scripts/build-map-style.mjs).
+ * LIGHT THEME ONLY — no dark mode anywhere.
+ * The tile provider is one configurable constant per style below: swap
+ * the URLs to change provider without rewriting the map code.
+ * Google/Apple tiles themselves cannot be used without an API key, so
+ * this keyless OSM vector style is the closest free match. Rejected
+ * raster providers, all tested 2026-12-06: CARTO Voyager (needs an API
+ * key — "API KEY REQUIRED" watermarks), CARTO fastly light_all (blank
+ * tiles), Wikimedia osm-intl (HTTP 403), Esri World Street Map (beige),
+ * OSM.de raster (white but raster, superseded by this vector map). */
+const MAP_STYLE_CUSTOM = 'positron-custom.json'; // local custom light style (served from Hosting)
+const MAP_STYLE_BRIGHT = 'https://tiles.openfreemap.org/styles/bright'; // OpenFreeMap bright, keyless
+
+/* A metre-radius circle as a GeoJSON polygon (MapLibre has no circle
+ * primitive) — 64 points, good enough at city zoom. */
+function circlePolygon(lat, lng, radiusM, points) {
+  const n = points || 64;
+  const R = 6378137;
+  const d = radiusM / R;
+  const latR = lat * Math.PI / 180, lngR = lng * Math.PI / 180;
+  const coords = [];
+  for (let i = 0; i <= n; i++) {
+    const brng = (i / n) * 2 * Math.PI;
+    const lat2 = Math.asin(Math.sin(latR) * Math.cos(d) + Math.cos(latR) * Math.sin(d) * Math.cos(brng));
+    const lng2 = lngR + Math.atan2(Math.sin(brng) * Math.sin(d) * Math.cos(latR), Math.cos(d) - Math.sin(latR) * Math.sin(lat2));
+    coords.push([lng2 * 180 / Math.PI, lat2 * 180 / Math.PI]);
+  }
+  return { type: 'Polygon', coordinates: [coords] };
 }
-function toggleBaseLayer(state, map) {
+const EMPTY_LINE = { type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: [] } };
+const EMPTY_POINTS = { type: 'FeatureCollection', features: [] };
+const EMPTY_FEATURES = { type: 'FeatureCollection', features: [] };
+
+/* Last-known real position, persisted on this phone. Used to centre the
+ * map on cold start and as the geofence centre until a fresh fix arrives
+ * — never a sample coordinate. */
+const LASTPOS_KEY = 'riderteam.lastpos';
+function loadLastPos() {
+  try {
+    const p = JSON.parse(window.localStorage.getItem(LASTPOS_KEY) || 'null');
+    if (p && Number.isFinite(p.lat) && Number.isFinite(p.lng)
+      && p.lat >= -90 && p.lat <= 90 && p.lng >= -180 && p.lng <= 180) return p;
+  } catch (e) { /* no saved position */ }
+  return null;
+}
+function saveLastPos(p) {
+  try {
+    window.localStorage.setItem(LASTPOS_KEY,
+      JSON.stringify({ lat: p.lat, lng: p.lng, accuracy: p.accuracy || null, ts: Date.now() }));
+  } catch (e) { /* storage unavailable — live position still works */ }
+}
+/* Best real position for the dot / camera / geofence, in priority order:
+ * 1. live WebView GPS fix · 2. the server's fresh copy of my location
+ * (the native background service's GPS fixes, <10 min old) · 3. the
+ * last-known position saved on this phone (<24 h old). Never a sample. */
+function bestPos() {
+  if (S.myPos) return { ...S.myPos, source: 'gps' };
+  if (S.serverPos && Date.now() - S.serverPos.ts < 10 * 60 * 1000) return { ...S.serverPos, source: 'server' };
+  if (!S.lastPos) S.lastPos = loadLastPos();
+  const last = S.lastPos;
+  if (last && Date.now() - (last.ts || 0) < 24 * 60 * 60 * 1000) return { ...last, source: 'last' };
+  return null;
+}
+/* One place where a fresh GPS fix is accepted: live position, saved
+ * last-known position, and the "no location" banner goes away. */
+function acceptFix(p) {
+  S.myPos = p;
+  S.lastPos = { lat: p.lat, lng: p.lng, accuracy: p.accuracy, ts: p.ts };
+  saveLastPos(S.lastPos);
+  hideGpsBanner();
+}
+
+/* "No location" banner (map tab) — shown instead of a fake location when
+ * no real position is available at all, with a retry action. */
+function showGpsBanner() { const b = $('gpsBanner'); if (b) b.classList.remove('hidden'); }
+function hideGpsBanner() { const b = $('gpsBanner'); if (b) b.classList.add('hidden'); }
+
+/* Route layers (three-layer blue, Google-Maps style) for one map.
+ * prefix 'nav' = live navigation route, 'history' = today's route.
+ * White casing under the light-blue underlay keeps the line readable
+ * on any background; the core is wide enough to see at a glance. */
+function ensureRouteLayers(map, prefix) {
+  if (!map.getSource(prefix + '-route')) {
+    map.addSource(prefix + '-route', { type: 'geojson', data: EMPTY_LINE });
+    map.addLayer({ id: prefix + '-route-casing', type: 'line', source: prefix + '-route',
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: { 'line-color': '#ffffff', 'line-width': 13, 'line-opacity': 0.95 } });
+    map.addLayer({ id: prefix + '-route-underlay', type: 'line', source: prefix + '-route',
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: { 'line-color': '#7fb3ff', 'line-width': 10, 'line-opacity': 0.9 } });
+    map.addLayer({ id: prefix + '-route-core', type: 'line', source: prefix + '-route',
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: { 'line-color': '#1a73e8', 'line-width': 6 } });
+  }
+}
+/* Set a route's data. Self-healing: if the style is loaded but the
+ * route source was dropped (style reload racing this call), recreate
+ * the layers first instead of silently dropping the route — a dropped
+ * setRouteData was why today's route once rendered stats + pins but
+ * no line at all. When the style is not loaded yet, the caller must
+ * have saved the coords in S (navCoords / histCoords) so the
+ * style.load handler re-applies them. */
+function setRouteData(map, prefix, latlngs) {
+  if (!map || !map.isStyleLoaded()) return;
+  if (!map.getSource(prefix + '-route')) ensureRouteLayers(map, prefix);
+  if (!map.getSource(prefix + '-route')) return;
+  map.getSource(prefix + '-route').setData({
+    type: 'Feature', properties: {},
+    geometry: { type: 'LineString', coordinates: (latlngs || []).map(([lat, lng]) => [lng, lat]) },
+  });
+}
+function clearRouteData(map, prefix) { setRouteData(map, prefix, []); }
+function setNavRoute(latlngs) { S.navCoords = latlngs; setRouteData(S.map, 'nav', latlngs); }
+function clearNavRoute() { S.navCoords = null; clearRouteData(S.map, 'nav'); }
+function setHistoryRoute(latlngs) { S.histCoords = latlngs; setRouteData(S.historyMap, 'history', latlngs); }
+function clearHistoryRoute() { S.histCoords = null; clearRouteData(S.historyMap, 'history'); }
+function routeBounds(latlngs) {
+  let minLat = 90, maxLat = -90, minLng = 180, maxLng = -180;
+  for (const [lat, lng] of latlngs) {
+    if (lat < minLat) minLat = lat;
+    if (lat > maxLat) maxLat = lat;
+    if (lng < minLng) minLng = lng;
+    if (lng > maxLng) maxLng = lng;
+  }
+  return [[minLng, minLat], [maxLng, maxLat]];
+}
+/* Fit the history map to the loaded route — only when the tab is
+ * actually visible. Fitting on a hidden (0-size) container computes a
+ * garbage camera (the start pin then sits at the screen edge and the
+ * route can sit off-screen), and the tab-switch handler re-fits once
+ * the map is sized. */
+function fitHistoryToRoute() {
+  if (!S.historyMap || !S.histCoords || S.histCoords.length < 2) return;
+  const el = $('historyMap');
+  if (!el || el.clientWidth <= 0 || el.clientHeight <= 0) return;
+  if (!$('tab-history').classList.contains('active')) return;
+  try { S.historyMap.fitBounds(routeBounds(S.histCoords), { padding: 40 }); } catch (e) { console.warn('fitBounds failed', e); }
+}
+
+/* Live-map overlays: geofence circle and GPS accuracy circle as canvas
+ * layers (they must be fills), and the own blue dot as a DOM MARKER —
+ * never a canvas circle layer. The canvas dot never appeared on the
+ * real phone even though the geofence (same position source) rendered,
+ * so the dot's visibility depended entirely on WebGL layer state
+ * (style reloads drop all custom layers). A DOM marker sits above the
+ * canvas and survives style changes — the rider name pills are DOM
+ * markers too and they render fine on this phone. (Re)applied on every
+ * style load — setStyle() drops all custom sources/layers, so the
+ * 'style.load' handler re-adds them and restores the data from S. */
+function ensureLiveOverlays(map) {
+  if (!map || !map.isStyleLoaded()) return;
+  ensureRouteLayers(map, 'nav');
+  if (!map.getSource('geofence')) {
+    map.addSource('geofence', { type: 'geojson', data: EMPTY_FEATURES });
+    map.addLayer({ id: 'geofence-fill', type: 'fill', source: 'geofence', paint: { 'fill-color': '#1a73e8', 'fill-opacity': 0.06 } });
+    map.addLayer({ id: 'geofence-line', type: 'line', source: 'geofence', paint: { 'line-color': '#1a73e8', 'line-width': 2, 'line-opacity': 0.7 } });
+  }
+  if (!map.getSource('my-accuracy')) {
+    map.addSource('my-accuracy', { type: 'geojson', data: EMPTY_FEATURES });
+    map.addLayer({ id: 'my-accuracy-fill', type: 'fill', source: 'my-accuracy', paint: { 'fill-color': '#1a73e8', 'fill-opacity': 0.12 } });
+  }
+  raiseOverlays(map);
+  refreshGeofence(map);
+  refreshMyDot(map);
+  if (S.navCoords) setRouteData(map, 'nav', S.navCoords);
+}
+/* Move the overlay layers to the top of the stack (in order), so the
+ * accuracy circle stays above the route lines, the geofence and every
+ * base-map layer. (The blue dot itself is a DOM marker now — see
+ * ensureMyDotMarker — so it is above the canvas by construction.) */
+function raiseOverlays(map) {
+  if (!map || !map.isStyleLoaded()) return;
+  for (const id of ['geofence-fill', 'geofence-line', 'my-accuracy-fill']) {
+    if (map.getLayer(id)) map.moveLayer(id);
+  }
+}
+/* Own blue GPS dot as a DOM marker: white ring + #1A73E8 core + glow,
+ * always above every map layer, never lost in a style reload. Created
+ * once, moved with setLngLat on every position update; removed when no
+ * real position is known at all (never a fake dot). */
+function ensureMyDotMarker(map) {
+  if (!map || !window.maplibregl) return;
+  const bp = bestPos();
+  if (!bp) {
+    if (S.myDotMarker) { S.myDotMarker.remove(); S.myDotMarker = null; S._dotAdded = false; }
+    return;
+  }
+  if (!S.myDotMarker) {
+    const el = document.createElement('div');
+    el.className = 'my-dot-marker';
+    el.innerHTML = '<span class="my-dot-glow"></span><span class="my-dot-core"></span>';
+    S.myDotMarker = new window.maplibregl.Marker({ element: el, anchor: 'center' });
+  }
+  S.myDotMarker.setLngLat([bp.lng, bp.lat]);
+  if (!S._dotAdded) { S.myDotMarker.addTo(map); S._dotAdded = true; }
+}
+function ensureHistoryOverlays(map) {
+  if (!map || !map.isStyleLoaded()) return;
+  ensureRouteLayers(map, 'history');
+  if (S.histCoords) setRouteData(map, 'history', S.histCoords);
+}
+function refreshGeofence(map) {
+  if (!map || !map.isStyleLoaded() || !map.getSource('geofence')) return;
+  const bp = bestPos();
+  map.getSource('geofence').setData(bp
+    ? { type: 'Feature', properties: {}, geometry: circlePolygon(bp.lat, bp.lng, S.radiusM) }
+    : EMPTY_FEATURES);
+}
+function refreshMyDot(map) {
+  if (!map) return;
+  const bp = bestPos();
+  // Blue dot — DOM marker (always visible, above the canvas).
+  ensureMyDotMarker(map);
+  // Accuracy circle — separate from the geofence radius, drawn from the
+  // GPS accuracy value (clamped so a bad fix cannot cover the map).
+  if (map.isStyleLoaded() && map.getSource('my-accuracy')) {
+    const acc = bp && Number.isFinite(bp.accuracy) ? Math.min(Math.max(bp.accuracy, 5), 500) : null;
+    map.getSource('my-accuracy').setData(bp && acc
+      ? { type: 'Feature', properties: {}, geometry: circlePolygon(bp.lat, bp.lng, acc) }
+      : EMPTY_FEATURES);
+  }
+  updateHeadingMarker(bp);
+}
+/* Direction arrow (rotated triangle) — only while moving with a heading.
+ * The rotation is applied to a CHILD div: MapLibre owns the marker
+ * element's own transform, so rotating the element itself would break
+ * its positioning. */
+function updateHeadingMarker(bp) {
+  const show = !!(bp && S.myPos && Number.isFinite(S.myPos.heading) && (S.myPos.speed || 0) > 0.5 && S.map && window.maplibregl);
+  if (!show) {
+    if (S.headingMarker) { S.headingMarker.remove(); S.headingMarker = null; }
+    return;
+  }
+  if (!S.headingMarker) {
+    const el = document.createElement('div');
+    el.className = 'heading-arrow';
+    el.innerHTML = '<div class="heading-arrow-inner">▲</div>';
+    S.headingMarker = new window.maplibregl.Marker({ element: el, anchor: 'center' })
+      .setLngLat([bp.lng, bp.lat]).addTo(S.map);
+  } else {
+    S.headingMarker.setLngLat([bp.lng, bp.lat]);
+  }
+  const inner = S.headingMarker.getElement().firstChild;
+  if (inner) inner.style.transform = 'rotate(' + S.myPos.heading + 'deg)';
+}
+
+/* If a style has not loaded after 12 s (e.g. the style file failed to
+ * fetch), switch to the other style once instead of a blank map. */
+function armStyleWatchdog(map, state) {
+  clearTimeout(state._wd);
+  const wanted = state.current;
+  state._wd = setTimeout(() => {
+    if (!map || map.isStyleLoaded() || state.current !== wanted || state.failedOver) return;
+    state.failedOver = true;
+    const other = wanted === 'custom' ? 'bright' : 'custom';
+    state.current = other;
+    map.setStyle(other === 'custom' ? MAP_STYLE_CUSTOM : MAP_STYLE_BRIGHT);
+    toast('ম্যাপের ধরন বদলে দেওয়া হয়েছে।');
+  }, 12000);
+}
+function toggleMapStyle(state, map) {
   if (!state || !map) return;
-  if (state.current === 'voyager') { map.removeLayer(state.voyager); state.osm.addTo(map); state.current = 'osm'; }
-  else { map.removeLayer(state.osm); state.voyager.addTo(map); state.current = 'voyager'; }
+  const next = state.current === 'custom' ? 'bright' : 'custom';
+  state.current = next;
+  map.setStyle(next === 'custom' ? MAP_STYLE_CUSTOM : MAP_STYLE_BRIGHT);
+  armStyleWatchdog(map, state);
 }
 
 /* ---------- map ---------- */
+function createMap(containerId, center, zoom, onStyleLoad) {
+  if (typeof window === 'undefined' || !window.maplibregl) {
+    toast('এই ফোনে ম্যাপ দেখানো যাচ্ছে না (WebGL দরকার)।');
+    return null;
+  }
+  let map = null;
+  try {
+    map = new window.maplibregl.Map({
+      container: containerId,
+      style: MAP_STYLE_CUSTOM,
+      center: [center[1], center[0]], // MapLibre wants [lng, lat]
+      zoom,
+      attributionControl: { compact: true },
+      maxZoom: 19,
+    });
+  } catch (e) {
+    console.warn('map init failed', e);
+    toast('ম্যাপ চালু করা যায়নি — এই ফোনে WebGL চালু আছে কি না দেখুন।');
+    return null;
+  }
+  map.on('style.load', onStyleLoad);
+  return map;
+}
+
 function initMap() {
   if (S.map) return;
-  S.map = L.map('map', { zoomControl: false }).setView([41.9, 12.5], 13); // Rome default until GPS arrives
-  S.baseState = addBaseLayers(S.map);
-  S.radiusCircle = L.circle([41.9, 12.5], { radius: S.radiusM, color: '#0b5fff', fillOpacity: 0.06 }).addTo(S.map);
+  // Centre on the rider's real position (last-known first, then the
+  // fresh fix) — never a hardcoded sample coordinate.
+  const bp = bestPos();
+  const center = bp ? [bp.lat, bp.lng] : [0, 0];
+  const zoom = bp ? 15 : 2;
+  S.map = createMap('map', center, zoom, () => ensureLiveOverlays(S.map));
+  if (!S.map) return;
+  // Belt and braces: the 'load' event fires once the style AND the
+  // first tiles are in — re-assert the overlays and the dot there too,
+  // in case a style.load fired before the map object was ready.
+  S.map.on('load', () => { ensureLiveOverlays(S.map); refreshMyDot(S.map); });
+  S.baseState = { current: 'custom' };
+  armStyleWatchdog(S.map, S.baseState);
+  S.follow = true;
+  $('centerBtn').classList.add('following');
+  // A manual drag turns following off — the camera must not fight the
+  // user while they explore. My Location turns it back on.
+  S.map.on('dragstart', () => {
+    S.follow = false;
+    $('centerBtn').classList.remove('following');
+  });
 }
 
 function initHistoryMap() {
   if (S.historyMap) return;
-  S.historyMap = L.map('historyMap', { zoomControl: false }).setView([41.9, 12.5], 12);
-  S.histBaseState = addBaseLayers(S.historyMap);
+  const bp = bestPos();
+  const center = bp ? [bp.lat, bp.lng] : [0, 0];
+  const zoom = bp ? 12 : 2;
+  S.historyMap = createMap('historyMap', center, zoom, () => ensureHistoryOverlays(S.historyMap));
+  if (!S.historyMap) return;
+  // Belt and braces (same as the live map): re-assert the route layers
+  // on 'load' too, not only on 'style.load' — the route line must never
+  // depend on a single event firing.
+  S.historyMap.on('load', () => ensureHistoryOverlays(S.historyMap));
+  S.histBaseState = { current: 'custom' };
+  armStyleWatchdog(S.historyMap, S.histBaseState);
 }
 
-/* Floating map buttons (layers / locate / zoom) — the maps' own
- * Leaflet zoom control is off; these are the controls. */
-$('layersBtn').onclick = () => toggleBaseLayer(S.baseState, S.map);
-$('histLayersBtn').onclick = () => toggleBaseLayer(S.histBaseState, S.historyMap);
+/* Floating map buttons — the live map has no layers toggle any more
+ * (custom Positron permanently); the history map keeps its own.
+ * The maps' own MapLibre zoom control is off; these are the controls. */
+$('histLayersBtn').onclick = () => toggleMapStyle(S.histBaseState, S.historyMap);
 $('zoomInBtn').onclick = () => { if (S.map) S.map.zoomIn(); };
 $('zoomOutBtn').onclick = () => { if (S.map) S.map.zoomOut(); };
 $('histZoomInBtn').onclick = () => { if (S.historyMap) S.historyMap.zoomIn(); };
@@ -322,68 +922,72 @@ $('radiusSlider').addEventListener('input', (e) => {
   $('radiusLabel').textContent = label;
   const badge = $('radiusBadge');
   if (badge) badge.textContent = label;
-  if (S.radiusCircle && S.myPos) {
-    S.radiusCircle.setLatLng([S.myPos.lat, S.myPos.lng]);
-    S.radiusCircle.setRadius(S.radiusM);
-  }
+  refreshGeofence(S.map);
 });
 
 $('centerBtn').onclick = () => {
-  if (S.myPos && S.map) S.map.setView([S.myPos.lat, S.myPos.lng], 16);
-  else toast('এখনো আপনার অবস্থান পাওয়া যায়নি।');
+  const bp = bestPos();
+  if (bp && S.map) {
+    // My Location: re-enable following and fly to the real position.
+    S.follow = true;
+    $('centerBtn').classList.add('following');
+    try { S.map.flyTo({ center: [bp.lng, bp.lat], zoom: 16 }); } catch (e) { console.warn('flyTo failed', e); }
+    hideGpsBanner();
+  } else {
+    showGpsBanner();
+    toast('এখনো আপনার অবস্থান পাওয়া যায়নি।');
+  }
 };
 
+/* Retry when no location is available: ask the Android permission
+ * natively first (system dialog — more reliable than the WebView prompt),
+ * then restart the watch. */
+$('gpsRetryBtn').onclick = async () => {
+  await bgCall('requestFineLocation');
+  S.gpsDenied = false;
+  hideGpsBanner();
+  startGeoWatch(true);
+  toast('অবস্থানের অনুমতি চাওয়া হচ্ছে…');
+};
+
+/* Name pill shown on the map for one rider (HTML marker content). */
+function riderMarkerHtml(r) {
+  return '<div style="background:' + (r.isMe ? '#0b5fff' : '#0a8a3f') + ';color:#fff;border-radius:999px;padding:4px 8px;font-size:12px;font-weight:700;white-space:nowrap;border:2px solid #fff;box-shadow:0 1px 6px rgba(0,0,0,.4)">' + escapeHtml(r.name) + '</div>';
+}
+
 function renderRiders() {
-  const list = $('riderList');
-  list.innerHTML = '';
-  if (!S.myPos && S.riders.length === 0) {
-    list.innerHTML = '<p class="muted">ডেলিভারি অন করুন — তাহলে আপনার টিমের সদস্যদের লাইভ অবস্থান এখানে দেখা যাবে।</p>';
-  }
-  // Remove markers for riders no longer live
-  const liveNames = new Set(S.riders.map((r) => r.username));
-  for (const u of Object.keys(S.markers)) {
-    if (!liveNames.has(u)) { S.map.removeLayer(S.markers[u]); delete S.markers[u]; }
-  }
-  for (const r of S.riders) {
-    const distKm = S.myPos ? haversineKm(S.myPos, r) : null;
-    const moving = r.speed != null && r.speed > 0.5;
-    const label = (moving ? 'চলছে' : 'থেমে আছে');
-    // Marker
-    const icon = L.divIcon({
-      className: 'rider-marker',
-      html: '<div style="background:' + (r.isMe ? '#0b5fff' : '#0a8a3f') + ';color:#fff;border-radius:999px;padding:4px 8px;font-size:12px;font-weight:700;white-space:nowrap;border:2px solid #fff;box-shadow:0 1px 6px rgba(0,0,0,.4)">' + escapeHtml(r.name) + '</div>',
-      iconSize: null, iconAnchor: [20, 12],
-    });
-    // My own name marker follows my live GPS fix, not the last server
-    // position — the server doc can be minutes stale after I move, which
-    // left the name sitting at the old place while the blue dot moved.
-    const pos = (r.isMe && S.myPos) ? [S.myPos.lat, S.myPos.lng] : [r.lat, r.lng];
-    if (S.markers[r.username]) {
-      S.markers[r.username].setLatLng(pos).setIcon(icon);
-    } else {
-      S.markers[r.username] = L.marker(pos, { icon }).addTo(S.map)
-        .on('click', () => openRiderCard(r));
+  // The rider LIST lived in the live-map bottom sheet — that sheet was
+  // removed (members live in the Team tab now). What remains here is
+  // the rider MARKERS on the map (tap opens the rider card) plus the
+  // own blue dot / geofence refresh.
+  if (S.map) {
+    // Remove markers for riders no longer live
+    const liveNames = new Set(S.riders.map((r) => r.username));
+    for (const u of Object.keys(S.markers)) {
+      if (!liveNames.has(u)) { S.markers[u].remove(); delete S.markers[u]; }
     }
-    // Row
-    const row = document.createElement('button');
-    row.className = 'rider-row';
-    row.type = 'button';
-    row.innerHTML = '<span class="avatar small" style="background:' + avatarColor(r.name) + '">' + escapeHtml(initials(r.name)) + '</span>'
-      + '<span class="rider-text"><strong>'
-      + escapeHtml(r.name) + '</strong> ' + (r.isMe ? '(আমি)' : '') + '<br><span class="dist">'
-      + '<span class="status-dot ' + (moving ? 'moving' : 'stopped') + '"></span>'
-      + label + ' • আজ ' + fmtKm(r.todayKm) + ' • ' + fmtTime(r.updatedAt) + '</span></span>'
-      + '<span class="dist">' + (distKm == null ? '' : fmtKm(distKm)) + '</span>';
-    row.onclick = () => openRiderCard(r);
-    list.appendChild(row);
-  }
-  // My marker + radius circle
-  if (S.myPos && S.map) {
-    if (!S.myMarker) {
-      S.myMarker = L.circleMarker([S.myPos.lat, S.myPos.lng], { radius: 8, color: '#0b5fff', fillColor: '#0b5fff', fillOpacity: 0.9 }).addTo(S.map);
-    } else S.myMarker.setLatLng([S.myPos.lat, S.myPos.lng]);
-    S.radiusCircle.setLatLng([S.myPos.lat, S.myPos.lng]);
-    S.radiusCircle.setRadius(S.radiusM);
+    for (const r of S.riders) {
+      // My own name marker follows my live GPS fix, not the last server
+      // position — the server doc can be minutes stale after I move, which
+      // left the name sitting at the old place while the blue dot moved.
+      const pos = (r.isMe && S.myPos) ? [S.myPos.lat, S.myPos.lng] : [r.lat, r.lng];
+      if (S.markers[r.username]) {
+        S.markers[r.username].setLngLat([pos[1], pos[0]]);
+        S.markers[r.username].getElement().innerHTML = riderMarkerHtml(r);
+      } else {
+        const el = document.createElement('div');
+        el.className = 'rider-marker';
+        el.innerHTML = riderMarkerHtml(r);
+        const marker = new window.maplibregl.Marker({ element: el, anchor: 'center' })
+          .setLngLat([pos[1], pos[0]]).addTo(S.map);
+        marker.getElement().addEventListener('click', () => openRiderCard(r));
+        S.markers[r.username] = marker;
+      }
+    }
+    // My blue dot + radius circle follow live GPS (GeoJSON overlays).
+    ensureLiveOverlays(S.map);
+    refreshMyDot(S.map);
+    refreshGeofence(S.map);
   }
 }
 
@@ -418,6 +1022,26 @@ async function refreshLive() {
   try {
     const data = await api('/api/location', { action: 'getliveteam' });
     S.riders = data.riders || [];
+    // Server copy of MY location (the native background service's GPS
+    // fixes): if the WebView GPS has not delivered a fix, the dot and
+    // geofence use this real position instead of staying blank. This is
+    // the fix for the missing blue dot — the service posts fixes to
+    // Firestore, but nothing fed them back into the map before.
+    if (data.myLocation && Number.isFinite(data.myLocation.lat) && Number.isFinite(data.myLocation.lng)) {
+      const srv = {
+        lat: data.myLocation.lat, lng: data.myLocation.lng,
+        accuracy: data.myLocation.accuracy, speed: data.myLocation.speed,
+        ts: data.myLocation.updatedAt,
+      };
+      if (Date.now() - srv.ts < 10 * 60 * 1000) {
+        const isNew = !S.serverPos || S.serverPos.ts !== srv.ts;
+        S.serverPos = srv;
+        if (isNew && !S.myPos) {
+          S.lastPos = { lat: srv.lat, lng: srv.lng, accuracy: srv.accuracy, ts: srv.ts };
+          saveLastPos(S.lastPos);
+        }
+      }
+    }
     // A teammate I can newly see means my team just changed (e.g. an
     // approval went through) — my stored location's sharedWith list is
     // stale for them, so re-share my position right now instead of
@@ -440,7 +1064,7 @@ async function refreshLive() {
           const key = r.username + ':' + Math.floor(Date.now() / 300000);
           if (S.lastAlertKey !== key) {
             S.lastAlertKey = key;
-            toast('⚠️ ' + r.name + ' তোমার কাছে আছে (' + Math.round(dM) + ' মি)');
+            fireProximityAlert(r, Math.round(dM));
           }
         }
       }
@@ -565,6 +1189,7 @@ $('deliveryToggle').onclick = async () => {
   setDeliveryUI(S.deliveryOn);
   if (S.deliveryOn) {
     toast('ডেলিভারি চালু — আপনার অবস্থান টিমের সাথে শেয়ার হচ্ছে।');
+    requestNotifPermission(); // fire and forget — a denial only means toasts
     if (S.myPos) sendLocation(S.myPos, true);
     startBackgroundService(); // fire and forget; foreground works even if this fails
   } else {
@@ -582,27 +1207,43 @@ $('batterySaver').addEventListener('change', (e) => {
 });
 
 let geoWatchId = null;
-function startGeoWatch() {
-  if (!('geolocation' in navigator)) { toast('এই ডিভাইসে GPS পাওয়া যায়নি।'); return; }
-  if (geoWatchId != null) return;
+function startGeoWatch(force) {
+  if (!('geolocation' in navigator)) { showGpsBanner(); toast('এই ডিভাইসে GPS পাওয়া যায়নি।'); return; }
+  if (geoWatchId != null) {
+    if (!force) return;
+    navigator.geolocation.clearWatch(geoWatchId);
+    geoWatchId = null;
+  }
   geoWatchId = navigator.geolocation.watchPosition(
     (pos) => {
       const p = {
         lat: pos.coords.latitude, lng: pos.coords.longitude,
         accuracy: pos.coords.accuracy, speed: pos.coords.speed,
-        ts: Date.now(),
+        heading: pos.coords.heading, ts: Date.now(),
       };
       const moved = !S.myPos || haversineKm(S.myPos, p) * 1000 >= 5;
-      S.myPos = p;
+      acceptFix(p);
       if (!S.map) return;
-      if (!S._centered) { S.map.setView([p.lat, p.lng], 15); S._centered = true; }
-      renderRiders();
+      // Move the blue dot FIRST, directly — it must not depend on the
+      // rider-list render below (which can throw on a bad rider row).
+      try { refreshMyDot(S.map); } catch (e) { console.warn('refreshMyDot failed', e); }
+      try {
+        // Follow mode: keep the camera on the rider, but never fight the
+        // user — a manual drag turns following off (see dragstart).
+        if (S.follow) {
+          const z = S.map.getZoom() < 14 ? 15 : S.map.getZoom();
+          S.map.easeTo({ center: [p.lng, p.lat], zoom: z, duration: 500 });
+        }
+      } catch (e) { console.warn('follow easeTo failed', e); }
+      try { renderRiders(); } catch (e) { console.warn('renderRiders failed', e); }
       if (moved) maybeSendLocation();
     },
     (err) => {
       console.warn('geolocation error', err);
       if (err && err.code === 1) {
-        toast('লোকেশনের অনুমতি দিন: Settings → Apps → Rider Team → Permissions → Location → Allow করুন, তারপর অ্যাপটি আবার খুলুন।', 8000);
+        S.gpsDenied = true;
+        showGpsBanner();
+        toast('লোকেশনের অনুমতি দিন: Settings → Apps → Rider Team → Permissions → Location → Allow করুন, তারপর "আবার চেষ্টা করুন" চাপুন।', 8000);
       } else if (err && err.code === 3) {
         toast('GPS সিগন্যাল পাওয়া যাচ্ছে না — খোলা জায়গায় গিয়ে আবার চেষ্টা করুন।', 5000);
       } else if (err && err.code === 2) {
@@ -611,6 +1252,10 @@ function startGeoWatch() {
     },
     { enableHighAccuracy: true, maximumAge: 10000, timeout: 20000 }
   );
+  // If no fix arrives at all (prompt never answered, GPS off), say so
+  // plainly with a retry action instead of leaving a blank dot.
+  clearTimeout(S._gpsWatchdog);
+  S._gpsWatchdog = setTimeout(() => { if (!bestPos()) showGpsBanner(); }, 20000);
 }
 
 /** Battery-saver engine: decides HOW OFTEN to send a location update. */
@@ -645,12 +1290,19 @@ async function sendLocation(pos, force) {
     const data = await api('/api/location', {
       action: 'updatelocation',
       lat: pos.lat, lng: pos.lng,
-      accuracy: pos.accuracy, speed: pos.speed,
+      accuracy: pos.accuracy, speed: pos.speed, heading: pos.heading,
       deliveryOn: S.deliveryOn, alertRadius: S.radiusM,
     });
     S.lastSent = { ...pos };
     if (data.nearby && data.nearby.length) {
-      for (const n of data.nearby) toast('⚠️ ' + n.name + ' তোমার কাছে আছে (' + n.distanceM + ' মি)');
+      // text is null while the 5-min cooldown is active — toast + sound
+      // at most once per teammate per window (the bell entry already
+      // carries the same enriched text from the server path).
+      for (const n of data.nearby) {
+        if (!n.text) continue;
+        toast('⚠️ ' + n.text);
+        postProximityNotification(n.uid || n.username, n.text);
+      }
     }
     if (data.todayKm != null) $('profileKm').textContent = fmtKm(data.todayKm);
   } catch (e) {
@@ -726,15 +1378,14 @@ async function startNavigation(target) {
   endNavigation(true);
   const route = await fetchRoute(S.myPos, target);
   S.nav = { target, targetName: target.name, ...route };
-  if (S.routeLine) S.map.removeLayer(S.routeLine);
-  S.routeLine = L.polyline(route.points, { color: '#0b5fff', weight: 5 }).addTo(S.map);
-  S.map.fitBounds(S.routeLine.getBounds().pad(0.2));
+  setNavRoute(route.points);
+  if (S.map) S.map.fitBounds(routeBounds(route.points), { padding: 40 });
   updateNavBanner();
   $('navBanner').classList.remove('hidden');
   // Re-route as we move (watchPosition, high accuracy only while navigating).
   S.navWatch = navigator.geolocation.watchPosition(
     async (pos) => {
-      S.myPos = { lat: pos.coords.latitude, lng: pos.coords.longitude, speed: pos.coords.speed, accuracy: pos.coords.accuracy, ts: Date.now() };
+      acceptFix({ lat: pos.coords.latitude, lng: pos.coords.longitude, speed: pos.coords.speed, accuracy: pos.coords.accuracy, heading: pos.coords.heading, ts: Date.now() });
       if (!S.nav) return;
       const dM = haversineKm(S.myPos, S.nav.target) * 1000;
       if (dM <= 80) {
@@ -743,8 +1394,7 @@ async function startNavigation(target) {
       }
       const fresh = await fetchRoute(S.myPos, S.nav.target);
       S.nav = { ...S.nav, ...fresh };
-      if (S.routeLine) S.map.removeLayer(S.routeLine);
-      S.routeLine = L.polyline(fresh.points, { color: '#0b5fff', weight: 5 }).addTo(S.map);
+      setNavRoute(fresh.points);
       updateNavBanner();
     },
     (err) => console.warn('nav watch error', err),
@@ -762,7 +1412,7 @@ function updateNavBanner() {
 
 function endNavigation(silent) {
   if (S.navWatch != null) { navigator.geolocation.clearWatch(S.navWatch); S.navWatch = null; }
-  if (S.routeLine) { S.map.removeLayer(S.routeLine); S.routeLine = null; }
+  clearNavRoute();
   S.nav = null;
   $('navBanner').classList.add('hidden');
   if (!silent) toast('নেভিগেশন শেষ হয়েছে।');
@@ -916,7 +1566,7 @@ async function loadNotifs() {
 
 /* ---------- history ---------- */
 let historyLoading = false;
-let historyArrows = null; // layer group holding the direction triangles
+let historyArrows = []; // MapLibre Markers holding the direction triangles
 
 /* Snap raw GPS fixes to the roads actually travelled (OSRM match).
  * Returns [lat, lng] pairs along the road, or null to fall back to the
@@ -929,7 +1579,15 @@ async function snapToRoads(points) {
     for (let i = 0; i < points.length; i += 99) {
       const chunk = points.slice(i, Math.min(points.length, i + 100));
       const coords = chunk.map((p) => p.lng + ',' + p.lat).join(';');
-      const res = await fetch('https://router.project-osrm.org/match/v1/driving/' + coords + '?overview=full&geometries=geojson');
+      // A hung OSRM request must not block later history loads forever
+      // (the historyLoading flag would stay stuck and the route would
+      // never re-draw): 15 s per chunk, then fall back to raw points.
+      const ctrl = new AbortController();
+      const to = setTimeout(() => ctrl.abort(), 15000);
+      let res;
+      try {
+        res = await fetch('https://router.project-osrm.org/match/v1/driving/' + coords + '?overview=full&geometries=geojson', { signal: ctrl.signal });
+      } finally { clearTimeout(to); }
       if (!res.ok) return null;
       const data = await res.json();
       const g = data.matchings && data.matchings[0] && data.matchings[0].geometry;
@@ -946,10 +1604,11 @@ async function snapToRoads(points) {
 }
 
 /* Small white direction triangles along the route, rotated to the
- * bearing of travel. Plain Leaflet divIcons — no plugin needed. */
-function addDirectionArrows(latlngs) {
-  if (!latlngs || latlngs.length < 3) return null;
-  const group = L.layerGroup();
+ * bearing of travel. Plain HTML markers — no plugin needed. Returns
+ * the marker list (call .remove() on each to clear). */
+function addDirectionArrows(map, latlngs) {
+  const markers = [];
+  if (!map || !latlngs || latlngs.length < 3) return markers;
   const step = latlngs.length > 60 ? 15 : 8;
   for (let i = 10; i < latlngs.length - 1; i += step) {
     const [lat1, lng1] = latlngs[i];
@@ -959,14 +1618,14 @@ function addDirectionArrows(latlngs) {
     const y = Math.sin(dLng) * Math.cos(a2);
     const x = Math.cos(a1) * Math.sin(a2) - Math.sin(a1) * Math.cos(a2) * Math.cos(dLng);
     const bearing = (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
-    const icon = L.divIcon({
-      className: 'route-arrow',
-      html: '<div style="transform: rotate(' + Math.round(bearing) + 'deg)">▲</div>',
-      iconSize: [14, 14], iconAnchor: [7, 7],
-    });
-    L.marker(latlngs[i], { icon, interactive: false, keyboard: false }).addTo(group);
+    const el = document.createElement('div');
+    el.className = 'route-arrow';
+    el.style.pointerEvents = 'none';
+    el.innerHTML = '<div style="transform: rotate(' + Math.round(bearing) + 'deg)">▲</div>';
+    markers.push(new window.maplibregl.Marker({ element: el, anchor: 'center' })
+      .setLngLat([lng1, lat1]).addTo(map));
   }
-  return group;
+  return markers;
 }
 
 async function loadHistory(quiet) {
@@ -987,6 +1646,13 @@ async function loadHistory(quiet) {
       + '<div><span class="muted">রুট পয়েন্ট</span><strong>' + bnNum(data.pointCount) + '</strong></div>'
       + '<div><span class="muted">সময়</span><strong>' + bnNum(mins) + ' মিনিট</strong></div></div>'
       + (data.stopCount === 0 ? '<div class="info-strip">ℹ️ এই দিনে ৩ মিনিটের বেশি কোনো থামা নেই।</div>' : '');
+    // The collapsed one-line bar over the map: date • rider • distance
+    // • stops • time. Tapping it expands the full details.
+    const line = $('historySummaryLine');
+    if (line) {
+      line.textContent = '📅 ' + data.date + ' • ' + data.name + ' • ' + fmtKm(data.totalKm)
+        + ' • ' + bnNum(data.stopCount) + ' বার থামা • ' + bnNum(mins) + ' মিনিট';
+    }
     const stops = $('stopList');
     stops.innerHTML = '';
     (data.stops || []).forEach((s) => {
@@ -997,21 +1663,27 @@ async function loadHistory(quiet) {
     if (!stops.children.length) stops.innerHTML = '<li class="muted">এই দিনে ৩ মিনিটের বেশি কোনো থামা নেই।</li>';
     // Draw the day's route — snapped to the roads actually travelled
     // so the line bends along the streets instead of cutting corners.
-    if (S.historyLine) S.historyMap.removeLayer(S.historyLine);
-    S.historyLine = null;
-    if (historyArrows) S.historyMap.removeLayer(historyArrows);
-    historyArrows = null;
-    if (S.historyStart) S.historyMap.removeLayer(S.historyStart);
-    if (S.historyEnd) S.historyMap.removeLayer(S.historyEnd);
+    // Re-assert the route layers FIRST: the history overlays used to be
+    // created only on style.load, so a setRouteData that ran while the
+    // style/source was not ready silently dropped the route — the stats
+    // and pins rendered, but the line never appeared.
+    clearHistoryRoute();
+    if (historyArrows.length) { historyArrows.forEach((m) => m.remove()); historyArrows = []; }
+    if (S.historyStart) { S.historyStart.remove(); S.historyStart = null; }
+    if (S.historyEnd) { S.historyEnd.remove(); S.historyEnd = null; }
     if (data.points && data.points.length) {
       const snapped = await snapToRoads(data.points);
       const latlngs = snapped || data.points.map((p) => [p.lat, p.lng]);
-      S.historyLine = L.polyline(latlngs, { color: '#0b5fff', weight: 5 }).addTo(S.historyMap);
-      historyArrows = addDirectionArrows(latlngs);
-      if (historyArrows) historyArrows.addTo(S.historyMap);
-      S.historyStart = L.marker(latlngs[0]).addTo(S.historyMap).bindPopup('শুরু: ' + fmtTime(data.points[0].ts));
-      S.historyEnd = L.marker(latlngs[latlngs.length - 1]).addTo(S.historyMap).bindPopup('শেষ: ' + fmtTime(data.points[data.points.length - 1].ts));
-      S.historyMap.fitBounds(S.historyLine.getBounds().pad(0.2));
+      ensureHistoryOverlays(S.historyMap);
+      setHistoryRoute(latlngs);
+      historyArrows = addDirectionArrows(S.historyMap, latlngs);
+      S.historyStart = new window.maplibregl.Marker().setLngLat([latlngs[0][1], latlngs[0][0]])
+        .setPopup(new window.maplibregl.Popup().setText('শুরু: ' + fmtTime(data.points[0].ts))).addTo(S.historyMap);
+      S.historyEnd = new window.maplibregl.Marker().setLngLat([latlngs[latlngs.length - 1][1], latlngs[latlngs.length - 1][0]])
+        .setPopup(new window.maplibregl.Popup().setText('শেষ: ' + fmtTime(data.points[data.points.length - 1].ts))).addTo(S.historyMap);
+      // Fit only when the tab is visible — fitting on the hidden
+      // (0-size) container computes a garbage camera.
+      fitHistoryToRoute();
     } else if (!quiet) {
       toast('এই দিনে কোনো রুট পাওয়া যায়নি।');
     }
@@ -1019,6 +1691,17 @@ async function loadHistory(quiet) {
   finally { historyLoading = false; }
 }
 $('historyLoadBtn').onclick = () => loadHistory(false);
+
+/* Route page: collapsed one-line summary bar over the full-page map.
+ * Tapping the bar expands the details sheet (pickers, দেখুন, stats,
+ * stops); the close button collapses it again. Collapsed by default. */
+function setHistoryDetails(open) {
+  $('historyDetails').classList.toggle('hidden', !open);
+  $('historySummaryBar').classList.toggle('hidden', open);
+  if (open && S.historyMap) setTimeout(() => S.historyMap.resize(), 50);
+}
+$('historySummaryBar').onclick = () => setHistoryDetails(true);
+$('historyDetailsClose').onclick = () => setHistoryDetails(false);
 
 async function fillHistoryRiders() {
   // Riders I can view history for: me + teammates.

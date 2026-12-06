@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <meta name="theme-color" content="#01204f">
 <title>Rider Team — রাইডার টিম</title>
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link rel="stylesheet" href="vendor/maplibre-gl.css">
 <link rel="stylesheet" href="style.css">
 <link rel="icon" type="image/png" href="logo.png">
 </head>
@@ -27,6 +27,11 @@
       <div class="logo"><img src="logo.png" alt="Rider Team" class="auth-logo"></div>
       <h1>Rider Team</h1>
       <p class="subtitle">রাইডার টিম — লাইভ ম্যাপ, টিম ও রুট</p>
+      <button id="googleBtn" class="btn google-btn" type="button">
+        <svg class="g-logo" viewBox="0 0 48 48" width="20" height="20" aria-hidden="true"><path fill="#FFC107" d="M43.6 20.1H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.9 1.2 8 3l5.7-5.7C34.5 6.1 29.5 4 24 4 13 4 4 13 4 24s9 20 20 20 20-9 20-20c0-1.3-.1-2.6-.4-3.9Z"/><path fill="#FF3D00" d="m6.3 14.7 6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.9 1.2 8 3l5.7-5.7C34.5 6.1 29.5 4 24 4 16.3 4 9.7 8.3 6.3 14.7Z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44Z"/><path fill="#1976D2" d="M43.6 20.1H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C36.9 39.2 44 34 44 24c0-1.3-.1-2.6-.4-3.9Z"/></svg>
+        Gmail দিয়ে লগইন করুন
+      </button>
+      <p class="or-divider"><span>অথবা ইউজারনেম দিয়ে</span></p>
       <div class="auth-tabs">
         <button id="tabLogin" class="auth-tab active" type="button">লগ ইন</button>
         <button id="tabSignup" class="auth-tab" type="button">সাইন আপ</button>
@@ -45,6 +50,26 @@
         <button id="authSubmit" class="btn primary big" type="submit">লগ ইন</button>
       </form>
       <p class="hint">সাইন আপ করলেই আপনার নিজের টিম তৈরি হয়ে যাবে।<br>কোনো ডেমো রাইডার নেই — শুধু আসল অ্যাকাউন্ট।</p>
+    </div>
+  </section>
+
+  <!-- ===== Username setup (first Google sign-in) ===== -->
+  <section id="setupView" class="view hidden">
+    <div class="auth-card">
+      <div class="logo"><img src="logo.png" alt="Rider Team" class="auth-logo"></div>
+      <h1>ইউজারনেম সেট করুন</h1>
+      <p class="subtitle">এই ইউজারনেম দিয়েই টিমের সদস্যরা আপনাকে খুঁজে পাবে। <strong>ইউজারনেম পরে আর বদলানো যাবে না।</strong></p>
+      <form id="setupForm">
+        <label>নাম
+          <input id="setupNameInput" type="text" autocomplete="name" placeholder="যেমন: মিরাজ উদ্দিন" required>
+        </label>
+        <label>ইউজারনেম
+          <input id="setupUsernameInput" type="text" autocomplete="off" placeholder="যেমন: miraj28" required>
+        </label>
+        <p id="setupAvail" class="avail"></p>
+        <p id="setupError" class="error hidden"></p>
+        <button id="setupSubmit" class="btn primary big" type="submit">সংরক্ষণ করুন</button>
+      </form>
     </div>
   </section>
 
@@ -68,34 +93,28 @@
 
     <!-- Live map tab -->
     <section id="tab-map" class="tab-page active">
+      <div id="gpsBanner" class="gps-banner hidden">
+        <span>অবস্থান পাওয়া যাচ্ছে না — লোকেশনের অনুমতি দিন, তারপর আবার চেষ্টা করুন।</span>
+        <button id="gpsRetryBtn" class="btn small" type="button">আবার চেষ্টা করুন</button>
+      </div>
       <div class="map-wrap">
         <div id="map"></div>
-        <button id="layersBtn" class="map-fab fab-tl" type="button" aria-label="ম্যাপের ধরন বদলান"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 13 9 5 9-5"/></svg></button>
         <button id="centerBtn" class="map-fab fab-tr" type="button" aria-label="আমার অবস্থান"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="6.5"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg></button>
         <div class="zoom-fab">
           <button id="zoomInBtn" type="button" aria-label="জুম ইন">+</button>
           <button id="zoomOutBtn" type="button" aria-label="জুম আউট">−</button>
-        </div>
-        <div class="radius-pill">
-          <span class="radius-pin">📍</span>
-          <span class="radius-text"><span class="radius-title">সতর্কতার ব্যাসার্ধ</span><strong id="radiusLabel">৫০০ মি</strong></span>
-          <input id="radiusSlider" type="range" min="200" max="1000" step="50" value="500" aria-label="সতর্কতার ব্যাসার্ধ">
-          <span id="radiusBadge" class="radius-badge">৫০০ মি</span>
         </div>
       </div>
       <div id="navBanner" class="nav-banner hidden">
         <div><strong id="navTarget">—</strong><br><span id="navInfo">—</span></div>
         <button id="navEndBtn" class="btn small" type="button">শেষ করো</button>
       </div>
-      <div id="enginePanel" class="engine">
-        <strong>🔋 ব্যাটারি সেভার</strong>
-        <span id="engineMode">বন্ধ — ট্র্যাকিং অফ</span>
-        <span id="engineInterval">—</span>
-        <span id="engineCountdown">—</span>
-        <span id="engineBattery">—</span>
-        <label class="saver-row"><input id="batterySaver" type="checkbox"> ব্যাটারি সেভার অন (থেমে থাকলে আপডেট বন্ধ)</label>
+      <div class="radius-pill">
+        <span class="radius-pin">📍</span>
+        <span class="radius-text"><span class="radius-title">সতর্কতার ব্যাসার্ধ</span><strong id="radiusLabel">৫০০ মি</strong></span>
+        <input id="radiusSlider" type="range" min="200" max="1000" step="50" value="500" aria-label="সতর্কতার ব্যাসার্ধ">
+        <span id="radiusBadge" class="radius-badge">৫০০ মি</span>
       </div>
-      <div id="riderList" class="rider-list"></div>
     </section>
 
     <!-- Team tab -->
@@ -139,24 +158,33 @@
       </div>
     </section>
 
-    <!-- History tab -->
+    <!-- History tab: the map fills the whole page. The summary is one
+         compact line overlaid at the bottom of the map; tapping it
+         expands the full details (pickers, দেখুন, stats, stops). -->
     <section id="tab-history" class="tab-page">
-      <div class="card">
-        <div class="card-title"><span class="title-icon">📅</span><h2>আজকের রুট / ইতিহাস</h2></div>
-        <div class="picker-row">
-          <label class="picker"><span class="picker-label">📅 তারিখ</span><input id="historyDate" type="date"></label>
-          <label class="picker"><span class="picker-label">👤 রাইডার</span><select id="historyRider"></select></label>
-        </div>
-        <button id="historyLoadBtn" class="btn primary big" type="button">🧭 দেখুন</button>
-        <div id="historySummary" class="summary"></div>
-        <ul id="stopList" class="list"></ul>
-      </div>
       <div class="history-map-wrap">
         <div id="historyMap" class="history-map"></div>
         <button id="histLayersBtn" class="map-fab fab-tr" type="button" aria-label="ম্যাপের ধরন বদলান"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 13 9 5 9-5"/></svg></button>
         <div class="zoom-fab zoom-tl">
           <button id="histZoomInBtn" type="button" aria-label="জুম ইন">+</button>
           <button id="histZoomOutBtn" type="button" aria-label="জুম আউট">−</button>
+        </div>
+        <button id="historySummaryBar" class="history-summary-bar" type="button">
+          <span id="historySummaryLine">আজকের রুট — বিস্তারিত দেখতে চাপুন</span>
+          <span class="chev" aria-hidden="true">▴</span>
+        </button>
+        <div id="historyDetails" class="history-details hidden">
+          <div class="details-head">
+            <div class="card-title"><span class="title-icon">📅</span><h2>আজকের রুট / ইতিহাস</h2></div>
+            <button id="historyDetailsClose" class="btn small" type="button" aria-label="বন্ধ করুন">▾</button>
+          </div>
+          <div class="picker-row">
+            <label class="picker"><span class="picker-label">📅 তারিখ</span><input id="historyDate" type="date"></label>
+            <label class="picker"><span class="picker-label">👤 রাইডার</span><select id="historyRider"></select></label>
+          </div>
+          <button id="historyLoadBtn" class="btn primary big" type="button">🧭 দেখুন</button>
+          <div id="historySummary" class="summary"></div>
+          <ul id="stopList" class="list"></ul>
         </div>
       </div>
     </section>
@@ -178,6 +206,16 @@
           <div class="stat-mini"><span class="stat-icon">📦</span><span class="stat-label">ডেলিভারি মোড</span><strong id="profileDelivery" class="off">বন্ধ</strong></div>
         </div>
         <button id="logoutBtn" class="btn danger big" type="button">↪ লগ আউট</button>
+      </div>
+      <div class="card">
+        <div class="card-title"><span class="title-icon">🔋</span><h2>ব্যাটারি সেভার</h2></div>
+        <div id="enginePanel" class="engine">
+          <span id="engineMode">বন্ধ — ট্র্যাকিং অফ</span>
+          <span id="engineInterval">—</span>
+          <span id="engineCountdown">—</span>
+          <span id="engineBattery">—</span>
+          <label class="saver-row"><input id="batterySaver" type="checkbox"> ব্যাটারি সেভার অন (থেমে থাকলে আপডেট বন্ধ)</label>
+        </div>
       </div>
       <div class="card">
         <div class="card-title"><span class="title-icon">ℹ️</span><h2>কিভাবে কাজ করে</h2></div>
@@ -225,7 +263,7 @@
   <div id="toast" class="toast hidden"></div>
 </div>
 
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="vendor/maplibre-gl.js"></script>
 <script type="module" src="app.js"></script>
 </body>
 </html>
