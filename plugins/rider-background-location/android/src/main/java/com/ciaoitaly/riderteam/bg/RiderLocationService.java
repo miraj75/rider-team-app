@@ -90,10 +90,12 @@ import java.util.concurrent.Executors;
  * forward events to.
  *
  * TWO LIVE PATHS, gated on configuration:
- *   - WS LIVE (wsUrl + teamId configured): fixes go to the team's
- *     Durable Object room over the LiveSocket WebSocket at ~1 Hz
- *     ({"t":"loc",...} with the GPS timestamp preserved). Firestore is
- *     used ONLY for route history, uploaded in batches (see below).
+ *   - WS LIVE (wsUrl + teamIds configured): fixes go to EVERY team's
+ *     Durable Object room over one LiveSocket per room (~1 Hz each,
+ *     {"t":"loc",...} with the GPS timestamp preserved) — the own
+ *     team plus every team I'm a member of, so a joined-team member
+ *     sees my live position and I see theirs. Firestore is used ONLY
+ *     for route history, uploaded in batches (see below).
  *     Teammate proximity alerts are NOT computed here in this mode —
  *     the JS side receives the same broadcasts via liveLocation events
  *     and owns proximity while the app is open.
@@ -163,12 +165,17 @@ public class RiderLocationService extends Service {
     private void writeHeartbeat() {
         try {
             JSONArray mates = new JSONArray();
+            java.util.Set<String> seenUids = new java.util.HashSet<>();
             boolean connected = false;
-            if (liveSocket != null) {
-                connected = liveSocket.isConnected();
+            // One socket per team room: connected when ANY room is up,
+            // teammates are the union across rooms (deduped by uid —
+            // the same rider can be in several of my teams' rooms).
+            for (LiveSocket sock : liveSockets) {
+                if (sock.isConnected()) connected = true;
                 try {
-                    for (JSONObject mate : liveSocket.getLatestTeammates().values()) {
-                        mates.put(mate);
+                    for (JSONObject mate : sock.getLatestTeammates().values()) {
+                        String uid = mate.optString("uid", "");
+                        if (!uid.isEmpty() && seenUids.add(uid)) mates.put(mate);
                     }
                 } catch (Exception ignored) {
                 }
@@ -218,13 +225,15 @@ public class RiderLocationService extends Service {
     private LocationCallback locationCallback;
     private ExecutorService executor;
     private FirestoreRest rest;
-    private LiveSocket liveSocket;
+    /** One LiveSocket per team room (own team + joined teams). Empty
+     * when the WS path is off — the Firestore live path runs instead. */
+    private final List<LiveSocket> liveSockets = new ArrayList<>();
     private String uid;
     private String username;
     private int alertRadius = 500;
     private boolean explicitStop = false;
 
-    /** WS live path active only when both are configured (persisted by the plugin's start()). */
+    /** WS live path active only when wsUrl + at least one teamId are configured (persisted by the plugin's start()). */
     private boolean liveConfigured = false;
 
     // Last ACCEPTED fix, for the impossible-jump filter.
@@ -267,8 +276,14 @@ public class RiderLocationService extends Service {
         username = prefs.getString("username", null);
         alertRadius = prefs.getInt("alertRadius", 500);
         String wsUrl = prefs.getString("wsUrl", "");
-        String teamId = prefs.getString("teamId", "");
-        liveConfigured = wsUrl != null && !wsUrl.isEmpty() && teamId != null && !teamId.isEmpty();
+        // Multi-room: teamIds is the comma-joined list written by the
+        // plugin (own team first, then joined teams). A prefs file
+        // written by an older APK has only the single teamId — read
+        // that as a one-room list so a restart after upgrade still
+        // joins the own-team room.
+        List<String> teamIds = parseTeamIds(prefs.getString("teamIds", ""));
+        if (teamIds.isEmpty()) teamIds = parseTeamIds(prefs.getString("teamId", ""));
+        liveConfigured = wsUrl != null && !wsUrl.isEmpty() && !teamIds.isEmpty();
         rest = new FirestoreRest(
                 prefs.getString("apiKey", ""),
                 prefs.getString("idToken", ""),
@@ -279,16 +294,19 @@ public class RiderLocationService extends Service {
             restoreRouteQueue(prefs);
             lastFlushAt = System.currentTimeMillis();
             final FirestoreRest tokenRest = rest;
-            liveSocket = new LiveSocket(wsUrl, teamId, () -> {
-                try {
-                    return tokenRest.refreshIdToken();
-                } catch (Exception e) {
-                    Log.w(TAG, "live socket token provider failed: " + e.getMessage());
-                    return null;
-                }
-            });
-            liveSocket.connect(prefs.getString("idToken", ""));
-            Log.i(TAG, "live socket enabled for team " + teamId);
+            for (String teamId : teamIds) {
+                LiveSocket sock = new LiveSocket(wsUrl, teamId, () -> {
+                    try {
+                        return tokenRest.refreshIdToken();
+                    } catch (Exception e) {
+                        Log.w(TAG, "live socket token provider failed: " + e.getMessage());
+                        return null;
+                    }
+                });
+                sock.connect(prefs.getString("idToken", ""));
+                liveSockets.add(sock);
+            }
+            Log.i(TAG, "live sockets enabled for " + teamIds.size() + " team room(s): " + teamIds);
             // Re-flush any route points that were queued before a kill/restart.
             flushRouteQueueAsync();
         }
@@ -321,13 +339,7 @@ public class RiderLocationService extends Service {
             }
             locationCallback = null;
         }
-        if (liveSocket != null) {
-            try {
-                liveSocket.close();
-            } catch (Exception ignored) {
-            }
-            liveSocket = null;
-        }
+        closeLiveSockets();
         // Best effort: tell teammates we stopped sharing. Only on an
         // explicit stop — if the system killed us, START_STICKY restarts
         // us and the next fix flips deliveryOn back to true anyway.
@@ -384,18 +396,35 @@ public class RiderLocationService extends Service {
             }
             locationCallback = null;
         }
-        if (liveSocket != null) {
-            try {
-                liveSocket.close();
-            } catch (Exception ignored) {
-            }
-            liveSocket = null;
-        }
+        closeLiveSockets();
         if (liveConfigured) persistRouteQueue();
         try {
             stopForeground(true);
         } catch (Exception ignored) {
         }
+    }
+
+    /** Close every room socket (Delivery OFF / service stop). Idempotent. */
+    private void closeLiveSockets() {
+        for (LiveSocket sock : liveSockets) {
+            try {
+                sock.close();
+            } catch (Exception ignored) {
+            }
+        }
+        liveSockets.clear();
+    }
+
+    /** Split a comma-joined teamIds pref value (or a single legacy
+     * teamId) into a deduped list, in the order given. */
+    private static List<String> parseTeamIds(String joined) {
+        List<String> out = new ArrayList<>();
+        if (joined == null || joined.isEmpty()) return out;
+        for (String part : joined.split(",")) {
+            String t = part.trim();
+            if (!t.isEmpty() && !out.contains(t)) out.add(t);
+        }
+        return out;
     }
 
     private void onFix(Location loc) {
@@ -424,7 +453,7 @@ public class RiderLocationService extends Service {
         final float speed = loc.hasSpeed() ? loc.getSpeed() : -1f;
         final float bearing = loc.hasBearing() ? loc.getBearing() : -1f;
         final int radius = alertRadius;
-        if (liveConfigured && liveSocket != null) {
+        if (liveConfigured && !liveSockets.isEmpty()) {
             handleLiveFix(lat, lng, accuracy, speed, bearing, ts);
         } else if (rest != null) {
             // No WS configured: original Firestore live path, untouched.
@@ -432,13 +461,18 @@ public class RiderLocationService extends Service {
         }
     }
 
-    /** WS mode: 1 Hz live send + enqueue for batched route history. Runs on the location callback thread — keep it light. */
+    /** WS mode: 1 Hz live send to EVERY room + enqueue for batched route history. Runs on the location callback thread — keep it light. */
     private void handleLiveFix(double lat, double lng, float accuracy, float speed, float bearing, long ts) {
         boolean sent = false;
-        try {
-            sent = liveSocket.sendLocation(lat, lng, speed, bearing, accuracy, ts);
-        } catch (Exception e) {
-            Log.w(TAG, "live send failed: " + e.getMessage());
+        // Same fix to every room; each socket sends at most once per
+        // second (its own reconnect/backoff is per-room, so one down
+        // room never blocks the others).
+        for (LiveSocket sock : liveSockets) {
+            try {
+                if (sock.sendLocation(lat, lng, speed, bearing, accuracy, ts)) sent = true;
+            } catch (Exception e) {
+                Log.w(TAG, "live send failed: " + e.getMessage());
+            }
         }
         if (!sent) {
             // Not an error worth logging every second: the socket may be

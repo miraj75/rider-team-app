@@ -12,6 +12,7 @@ import android.provider.Settings;
 
 import androidx.core.content.ContextCompat;
 
+import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
@@ -23,11 +24,14 @@ import com.getcapacitor.annotation.PermissionCallback;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /**
  * Capacitor bridge for the Rider Team background location service.
  *
  * Methods (called from public/app.js via window.Capacitor):
- *   start({uid, username, idToken, refreshToken, apiKey, alertRadius, wsUrl, teamId})
+ *   start({uid, username, idToken, refreshToken, apiKey, alertRadius, wsUrl, teamId, teamIds})
  *   stop() / isRunning() / getLiveStatus() / refreshLiveToken({idToken})
  *   requestFineLocation() / requestBackgroundLocation()
  *   openBatteryOptimizationSettings() / openAppSettings()
@@ -72,14 +76,16 @@ import org.json.JSONObject;
  * components until the user reopens the app. The :bg process +
  * START_STICKY covers recents-swipe and OS kills, not force-stop.
  *
- * wsUrl/teamId are OPTIONAL: when both are given, the service sends live
- * fixes over the WebSocket to the team's Durable Object room and uses
- * Firestore only for batched route history. When either is missing, the
- * service keeps the original Firestore live path (locations PATCH +
- * track append + proximity alerts) so the app works before the Worker
- * exists. wsUrl is the Worker base (e.g. wss://&lt;worker-domain&gt;) — the
- * service appends /room/&lt;teamId&gt;?token=... itself; a full room URL is
- * also accepted as-is.
+ * wsUrl/teamIds are OPTIONAL: when wsUrl plus at least one team id
+ * are given, the service sends live fixes over one WebSocket per team
+ * room (own team + joined teams) and uses Firestore only for batched
+ * route history. When either is missing, the service keeps the
+ * original Firestore live path (locations PATCH + track append +
+ * proximity alerts) so the app works before the Worker exists. wsUrl
+ * is the Worker base (e.g. wss://&lt;worker-domain&gt;) — the service
+ * appends /room/&lt;teamId&gt;?token=... itself; a full room URL is
+ * also accepted as-is. teamId (singular) stays as a fallback for
+ * older JS that only passes the own-team room.
  */
 @CapacitorPlugin(
         name = "RiderBackgroundLocation",
@@ -146,18 +152,42 @@ public class RiderBackgroundLocationPlugin extends Plugin {
         String refreshToken = call.getString("refreshToken");
         String apiKey = call.getString("apiKey");
         Integer alertRadius = call.getInt("alertRadius", 500);
-        // Optional live-socket config: both or neither.
+        // Optional live-socket config: wsUrl plus at least one team id.
+        // teamIds is the list of team-owner uids whose rooms the
+        // service joins (own team first, then joined teams); teamId
+        // (singular) is the legacy single-room fallback for older JS.
         String wsUrl = call.getString("wsUrl", "");
+        List<String> teamIds = new ArrayList<>();
+        try {
+            JSArray arr = call.getArray("teamIds", null);
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    String t = arr.optString(i, "");
+                    if (t != null && !t.isEmpty() && !teamIds.contains(t)) teamIds.add(t);
+                }
+            }
+        } catch (Exception ignored) {
+            // Fall through to the legacy teamId below.
+        }
         String teamId = call.getString("teamId", "");
-        if (wsUrl == null) wsUrl = "";
+        if (teamIds.isEmpty() && teamId != null && !teamId.isEmpty()) teamIds.add(teamId);
         if (teamId == null) teamId = "";
+        if (wsUrl == null) wsUrl = "";
         if (uid == null || username == null || idToken == null || refreshToken == null || apiKey == null) {
             call.reject("start: uid, username, idToken, refreshToken and apiKey are required");
             return;
         }
-        if ((wsUrl.isEmpty()) != (teamId.isEmpty())) {
-            call.reject("start: wsUrl and teamId must be given together (or neither, for the Firestore live path)");
+        if ((wsUrl.isEmpty()) != (teamIds.isEmpty())) {
+            call.reject("start: wsUrl and teamIds must be given together (or neither, for the Firestore live path)");
             return;
+        }
+        // teamIds is persisted comma-joined; teamId keeps the own-team
+        // (first) id so prefs written by this build still work if the
+        // service is ever started by older code reading teamId only.
+        StringBuilder teamIdsJoined = new StringBuilder();
+        for (String t : teamIds) {
+            if (teamIdsJoined.length() > 0) teamIdsJoined.append(',');
+            teamIdsJoined.append(t);
         }
         prefs().edit()
                 .putBoolean(KEY_RUNNING, true)
@@ -167,7 +197,8 @@ public class RiderBackgroundLocationPlugin extends Plugin {
                 .putString("refreshToken", refreshToken)
                 .putString("apiKey", apiKey)
                 .putString("wsUrl", wsUrl)
-                .putString("teamId", teamId)
+                .putString("teamIds", teamIdsJoined.toString())
+                .putString("teamId", teamIds.isEmpty() ? "" : teamIds.get(0))
                 .putInt("alertRadius", alertRadius != null ? alertRadius : 500)
                 .apply();
         // The service runs in the :bg process; this explicit intent
