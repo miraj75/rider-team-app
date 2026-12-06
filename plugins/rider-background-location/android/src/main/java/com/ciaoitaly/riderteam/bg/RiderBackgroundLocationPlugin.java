@@ -20,6 +20,9 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 /**
  * Capacitor bridge for the Rider Team background location service.
  *
@@ -29,10 +32,11 @@ import com.getcapacitor.annotation.PermissionCallback;
  *   requestFineLocation() / requestBackgroundLocation()
  *   openBatteryOptimizationSettings() / openAppSettings()
  *
- * Live events (JS: plugin.addListener('liveLocation' | 'liveState' | 'liveJoin' |
- * 'liveLeave' | 'liveError', cb)) forward the Durable Object room broadcasts
- * while the app is open. No listener is required: the service keeps the latest
- * teammate positions in memory and getLiveStatus() reports them.
+ * There is no live-event listener on this plugin: the service runs in
+ * the :bg process and cannot forward room broadcasts to JS (statics do
+ * not cross processes). While the app is open the web side owns its own
+ * room connection (public/live-socket.js); getLiveStatus() still reports
+ * the latest teammate positions the service saw, via its heartbeat.
  *
  * The service itself (RiderLocationService) does the work; this class
  * only validates + persists the start parameters, asks for runtime
@@ -41,6 +45,32 @@ import com.getcapacitor.annotation.PermissionCallback;
  * background location — the user must pick it in Settings) and the
  * "ignore battery optimisations" prompt (otherwise Android may kill
  * the service while the phone is idle).
+ *
+ * SEPARATE PROCESS (:bg): the service runs in its own process
+ * (android:process=":bg" in the plugin manifest), so swiping the app
+ * away from recents does not kill it. Two consequences live here:
+ *   - Java statics do NOT cross processes, so isRunning() and
+ *     getLiveStatus() must NEVER read a static flag on
+ *     RiderLocationService — they read the HEARTBEAT the service
+ *     writes into its own SharedPreferences file every 10 s, with a
+ *     30 s staleness threshold (see isServiceAlive()). The heartbeat
+ *     file is written only by the :bg process and only read here, so
+ *     the two processes can never clobber each other's writes.
+ *   - Explicit intents (new Intent(context, RiderLocationService.class))
+ *     address the service component, and Android routes them to the
+ *     :bg process automatically — startForegroundService() and
+ *     stopService() need no process handling of their own. Start
+ *     parameters survive the split because they live in
+ *     SharedPreferences (same app UID, same files, visible to both
+ *     processes); the service re-reads them in onStartCommand.
+ *   - There is no live-event sink any more: a sink set here would live
+ *     in the main process and the :bg service could never see it.
+ *     While the app is open the web side owns its own room connection
+ *     (public/live-socket.js); when closed there is no JS to forward to.
+ * HONEST LIMIT: a user FORCE-STOP (App info → Force stop) cannot be
+ * survived by any app, including Google Maps — Android blocks ALL
+ * components until the user reopens the app. The :bg process +
+ * START_STICKY covers recents-swipe and OS kills, not force-stop.
  *
  * wsUrl/teamId are OPTIONAL: when both are given, the service sends live
  * fixes over the WebSocket to the team's Durable Object room and uses
@@ -72,6 +102,40 @@ public class RiderBackgroundLocationPlugin extends Plugin {
 
     private SharedPreferences prefs() {
         return getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    /** The service's heartbeat file — written only by the :bg process,
+     * read only here. Kept separate from PREFS so the two processes
+     * never write the same file (SharedPreferences writes replace the
+     * whole file; concurrent writes from two processes could lose each
+     * other's keys). */
+    private SharedPreferences heartbeatPrefs() {
+        return getContext().getSharedPreferences(
+                RiderLocationService.HEARTBEAT_PREFS, Context.MODE_PRIVATE);
+    }
+
+    /** True only when Delivery was started AND the :bg service has
+     * ticked its heartbeat within HEARTBEAT_STALE_MS. The persisted
+     * flag alone is not enough (the OS may have killed the service
+     * since), and the heartbeat alone is not enough (a stale heartbeat
+     * from an old run must not count after an explicit stop — stop()
+     * clears it, and the threshold is the backstop for an OS kill,
+     * which skips onDestroy). */
+    private boolean isServiceAlive() {
+        if (!prefs().getBoolean(KEY_RUNNING, false)) return false;
+        long lastBeat = heartbeatPrefs().getLong(
+                RiderLocationService.KEY_HEARTBEAT_MS, 0);
+        if (lastBeat <= 0) return false;
+        return System.currentTimeMillis() - lastBeat
+                <= RiderLocationService.HEARTBEAT_STALE_MS;
+    }
+
+    /** Milliseconds since the last heartbeat, or -1 when there never
+     * was one. Diagnostic only (reported by getLiveStatus). */
+    private long heartbeatAgeMs() {
+        long lastBeat = heartbeatPrefs().getLong(
+                RiderLocationService.KEY_HEARTBEAT_MS, 0);
+        return lastBeat <= 0 ? -1 : System.currentTimeMillis() - lastBeat;
     }
 
     @PluginMethod
@@ -106,16 +170,10 @@ public class RiderBackgroundLocationPlugin extends Plugin {
                 .putString("teamId", teamId)
                 .putInt("alertRadius", alertRadius != null ? alertRadius : 500)
                 .apply();
-        // Forward room broadcasts to JS listeners while the bridge is alive.
-        // The service guards the sink itself (null-safe, exception-safe);
-        // when the app is closed the sink simply has no listeners.
-        RiderLocationService.setLiveEventSink((event, data) -> {
-            try {
-                if (getBridge() == null) return;
-                notifyListeners(event, JSObject.fromJSONObject(data));
-            } catch (Exception ignored) {
-            }
-        });
+        // The service runs in the :bg process; this explicit intent
+        // addresses the component and Android routes it there. Params
+        // are already in SharedPreferences, which the service re-reads
+        // in onStartCommand — nothing else needs to cross the process.
         Intent intent = new Intent(getContext(), RiderLocationService.class);
         intent.setAction(RiderLocationService.ACTION_START);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -131,8 +189,11 @@ public class RiderBackgroundLocationPlugin extends Plugin {
 
     @PluginMethod
     public void stop(PluginCall call) {
-        RiderLocationService.setLiveEventSink(null);
         prefs().edit().putBoolean(KEY_RUNNING, false).apply();
+        // Clear the heartbeat so isRunning() reads dead at once instead
+        // of stale-but-fresh for up to HEARTBEAT_STALE_MS. The explicit
+        // intent stops the service in the :bg process.
+        heartbeatPrefs().edit().clear().apply();
         getContext().stopService(new Intent(getContext(), RiderLocationService.class));
         JSObject ret = new JSObject();
         ret.put("stopped", true);
@@ -141,7 +202,10 @@ public class RiderBackgroundLocationPlugin extends Plugin {
 
     /** Push a fresh Firebase ID token into the running live socket (JS side, while the app is open).
      * The socket normally refreshes itself via the Secure Token API, so this is a proactive top-up,
-     * not a requirement. Persists the token either way. */
+     * not a requirement. Cross-process, the token is persisted to SharedPreferences — the service
+     * (in :bg) reads it on its next start, and its own socket refresh path mints fresh tokens
+     * from the stored refresh token anyway. A static call into the service would be a no-op
+     * across processes (statics do not cross), so it is deliberately not attempted. */
     @PluginMethod
     public void refreshLiveToken(PluginCall call) {
         String idToken = call.getString("idToken");
@@ -149,7 +213,7 @@ public class RiderBackgroundLocationPlugin extends Plugin {
             call.reject("refreshLiveToken: idToken is required");
             return;
         }
-        RiderLocationService.refreshLiveToken(idToken);
+        prefs().edit().putString("idToken", idToken).apply();
         JSObject ret = new JSObject();
         ret.put("updated", true);
         call.resolve(ret);
@@ -157,24 +221,37 @@ public class RiderBackgroundLocationPlugin extends Plugin {
 
     /** Live-socket status: whether the service runs, whether the WS path is configured/connected,
      * how many route points are queued for the batched Firestore upload, and the latest known
-     * teammate positions (from room broadcasts). Works even with no JS listener attached. */
+     * teammate positions. All of it comes from SharedPreferences — the persisted start params
+     * plus the service's heartbeat file — because the service lives in the :bg process and no
+     * static field or in-memory state on RiderLocationService is visible from here. Works even
+     * with no JS listener attached. */
     @PluginMethod
     public void getLiveStatus(PluginCall call) {
         boolean persisted = prefs().getBoolean(KEY_RUNNING, false);
+        boolean alive = isServiceAlive();
         String wsUrl = prefs().getString("wsUrl", "");
+        SharedPreferences hb = heartbeatPrefs();
         JSObject ret = new JSObject();
-        ret.put("running", RiderLocationService.sRunning);
+        ret.put("running", alive);
         ret.put("persisted", persisted);
-        ret.put("liveConfigured", RiderLocationService.isLiveConfigured()
-                || (wsUrl != null && !wsUrl.isEmpty()));
-        ret.put("liveConnected", RiderLocationService.isLiveConnected());
-        ret.put("queuedPoints", RiderLocationService.getQueuedPointCount());
+        ret.put("liveConfigured", wsUrl != null && !wsUrl.isEmpty());
+        ret.put("liveConnected", alive
+                && hb.getBoolean(RiderLocationService.KEY_HEARTBEAT_LIVE_CONNECTED, false));
+        ret.put("queuedPoints", alive
+                ? hb.getInt(RiderLocationService.KEY_HEARTBEAT_QUEUED_POINTS, 0) : 0);
+        ret.put("heartbeatAgeMs", heartbeatAgeMs());
         com.getcapacitor.JSArray teammates = new com.getcapacitor.JSArray();
-        try {
-            for (org.json.JSONObject mate : RiderLocationService.getLatestTeammates()) {
-                teammates.put(JSObject.fromJSONObject(mate));
+        if (alive) {
+            try {
+                String json = hb.getString(
+                        RiderLocationService.KEY_HEARTBEAT_TEAMMATES_JSON, "[]");
+                JSONArray arr = new JSONArray(json == null ? "[]" : json);
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject mate = arr.optJSONObject(i);
+                    if (mate != null) teammates.put(JSObject.fromJSONObject(mate));
+                }
+            } catch (Exception ignored) {
             }
-        } catch (Exception ignored) {
         }
         ret.put("teammates", teammates);
         call.resolve(ret);
@@ -182,7 +259,10 @@ public class RiderBackgroundLocationPlugin extends Plugin {
 
     @PluginMethod
     public void isRunning(PluginCall call) {
-        // "running" is the service object alive RIGHT NOW. A merely
+        // "running" is the service alive RIGHT NOW, proven by a fresh
+        // heartbeat from the :bg process — NOT a static flag (statics
+        // do not cross processes; the old sRunning read always saw
+        // false from here once the service moved to :bg). A merely
         // persisted start (KEY_RUNNING) must NOT count: the OS may have
         // killed the service since, and the JS self-heal restarts it
         // when Delivery is ON but the service is dead. "persisted"
@@ -190,7 +270,7 @@ public class RiderBackgroundLocationPlugin extends Plugin {
         // from "never started".
         boolean persisted = prefs().getBoolean(KEY_RUNNING, false);
         JSObject ret = new JSObject();
-        ret.put("running", RiderLocationService.sRunning);
+        ret.put("running", isServiceAlive());
         ret.put("persisted", persisted);
         call.resolve(ret);
     }

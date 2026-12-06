@@ -12,6 +12,7 @@ import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.location.Location;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.util.Log;
@@ -46,6 +47,47 @@ import java.util.concurrent.Executors;
  * The service only runs while Delivery is ON. It survives process death
  * (START_STICKY, params in SharedPreferences) and phone reboot
  * (BootReceiver).
+ *
+ * SEPARATE PROCESS (:bg — see the plugin's AndroidManifest.xml):
+ * the service runs in its own process, apart from the app's main
+ * (WebView) process. Swiping the app away from recents kills the main
+ * process, not this one, so recording keeps going as long as mobile
+ * data is on. The service is fully self-contained — params from
+ * SharedPreferences, Firestore via FirestoreRest (plain HTTPS), live
+ * GPS via LiveSocket (OkHttp WebSocket) — it never touches the WebView
+ * or any main-process memory, so nothing in it breaks across the
+ * process split.
+ *   HONEST LIMIT: a user FORCE-STOP (App info → Force stop) cannot be
+ * survived by any app, including Google Maps — Android blocks ALL
+ * components until the user reopens the app. The separate process +
+ * START_STICKY covers recents-swipe and OS kills, not force-stop.
+ *
+ * CROSS-PROCESS LIVENESS (why there is a heartbeat, not a static):
+ * Java static fields do NOT cross processes. The plugin runs in the
+ * main process, the service in :bg, so a static flag like the old
+ * sRunning / sInstance would always read unset from the plugin and
+ * isRunning() / getLiveStatus() would always report the service dead
+ * — the JS self-heal and the Profile status line would then restart
+ * (or mourn) a service that is actually alive. Instead the service
+ * writes a HEARTBEAT into its own SharedPreferences file every 10 s
+ * (timestamp + live-socket state + queued points + latest teammates),
+ * and the plugin reads that file with a 30 s staleness threshold.
+ * A dedicated prefs file (HEARTBEAT_PREFS) is used on purpose: only
+ * the :bg process ever writes it, the main process only reads it, so
+ * two processes can never clobber each other's writes to the same
+ * file. SharedPreferences reloads from disk when the file changes
+ * (startReloadIfChangedUnexpectedly on every read), so the main
+ * process sees the :bg writes; the 30 s threshold also absorbs any
+ * reload lag. ActivityManager.getRunningServices() was NOT used: it
+ * is deprecated and unreliable under Doze / on OEM builds, while a
+ * heartbeat proves the service is not just listed but actually
+ * running and ticking.
+ * The old static LiveEventSink is gone for the same reason — a sink
+ * set by the plugin would live in the main process and the :bg service
+ * could never see it. Nothing is lost: while the app is open the web
+ * side owns its own room connection (public/live-socket.js) and gets
+ * broadcasts directly; when the app is closed there is no JS to
+ * forward events to.
  *
  * TWO LIVE PATHS, gated on configuration:
  *   - WS LIVE (wsUrl + teamId configured): fixes go to the team's
@@ -91,59 +133,70 @@ public class RiderLocationService extends Service {
      * notifications or two sounds for the same teammate. */
     private static final String PROXIMITY_CHANNEL_ID = "rider_proximity";
 
-    /** True while the service object exists in this process. */
-    static volatile boolean sRunning = false;
+    /** Cross-process heartbeat (see the class header). The service
+     * writes into HEARTBEAT_PREFS every HEARTBEAT_INTERVAL_MS; the
+     * plugin treats a heartbeat older than HEARTBEAT_STALE_MS as a
+     * dead service. 10 s / 30 s gives 3x margin for Doze/scheduling
+     * lag while still noticing a real death within half a minute. */
+    public static final String HEARTBEAT_PREFS = "rider-team-bg-heartbeat";
+    public static final String KEY_HEARTBEAT_MS = "heartbeatMs";
+    public static final String KEY_HEARTBEAT_LIVE_CONNECTED = "liveConnected";
+    public static final String KEY_HEARTBEAT_QUEUED_POINTS = "queuedPoints";
+    public static final String KEY_HEARTBEAT_TEAMMATES_JSON = "teammatesJson";
+    public static final long HEARTBEAT_INTERVAL_MS = 10_000;
+    public static final long HEARTBEAT_STALE_MS = 30_000;
 
-    /** The live service instance, for plugin calls that arrive while the service runs
-     * (refreshLiveToken / getLiveStatus). Set in onCreate, cleared in onDestroy. */
-    private static volatile RiderLocationService sInstance;
+    private Handler heartbeatHandler;
+    private final Runnable heartbeatTick = new Runnable() {
+        @Override
+        public void run() {
+            writeHeartbeat();
+            if (heartbeatHandler != null) {
+                heartbeatHandler.postDelayed(this, HEARTBEAT_INTERVAL_MS);
+            }
+        }
+    };
 
-    /** JS-side sink for live events (liveLocation / liveState / ...), set by the plugin
-     * while the WebView bridge is alive. Best-effort only: null when the app is closed. */
-    public interface LiveEventSink {
-        void onLiveEvent(String event, JSONObject data);
-    }
-
-    private static volatile LiveEventSink sLiveEventSink;
-
-    public static void setLiveEventSink(LiveEventSink sink) {
-        sLiveEventSink = sink;
-    }
-
-    /** Push a fresh ID token into a running live socket (from JS while the app is open).
-     * Also persists it so a restarted service picks it up. No-op when the service is not running. */
-    public static void refreshLiveToken(String freshToken) {
-        RiderLocationService svc = sInstance;
-        if (svc == null || freshToken == null || freshToken.isEmpty()) return;
-        SharedPreferences prefs = svc.getSharedPreferences(
-                RiderBackgroundLocationPlugin.PREFS, MODE_PRIVATE);
-        prefs.edit().putString("idToken", freshToken).apply();
-        if (svc.liveSocket != null) svc.liveSocket.updateToken(freshToken);
-    }
-
-    /** Static snapshot for the plugin's getLiveStatus(). Safe to call when the service is dead. */
-    public static boolean isLiveConfigured() {
-        RiderLocationService svc = sInstance;
-        return svc != null && svc.liveConfigured;
-    }
-
-    public static boolean isLiveConnected() {
-        RiderLocationService svc = sInstance;
-        return svc != null && svc.liveSocket != null && svc.liveSocket.isConnected();
-    }
-
-    public static int getQueuedPointCount() {
-        RiderLocationService svc = sInstance;
-        if (svc == null) return 0;
-        synchronized (svc.routeQueueLock) {
-            return svc.routeQueue.size();
+    /** Write the liveness heartbeat + live state for the plugin (main
+     * process) to read. Runs on the service's main thread every 10 s;
+     * apply() is async, so a 1 Hz fix rate never blocks on disk. */
+    private void writeHeartbeat() {
+        try {
+            JSONArray mates = new JSONArray();
+            boolean connected = false;
+            if (liveSocket != null) {
+                connected = liveSocket.isConnected();
+                try {
+                    for (JSONObject mate : liveSocket.getLatestTeammates().values()) {
+                        mates.put(mate);
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+            int queued;
+            synchronized (routeQueueLock) {
+                queued = routeQueue.size();
+            }
+            getSharedPreferences(HEARTBEAT_PREFS, MODE_PRIVATE).edit()
+                    .putLong(KEY_HEARTBEAT_MS, System.currentTimeMillis())
+                    .putBoolean(KEY_HEARTBEAT_LIVE_CONNECTED, connected)
+                    .putInt(KEY_HEARTBEAT_QUEUED_POINTS, queued)
+                    .putString(KEY_HEARTBEAT_TEAMMATES_JSON, mates.toString())
+                    .apply();
+        } catch (Exception e) {
+            Log.w(TAG, "heartbeat write failed: " + e.getMessage());
         }
     }
 
-    public static List<JSONObject> getLatestTeammates() {
-        RiderLocationService svc = sInstance;
-        if (svc == null || svc.liveSocket == null) return new ArrayList<>();
-        return new ArrayList<>(svc.liveSocket.getLatestTeammates().values());
+    /** Clear the heartbeat so a clean stop reads dead immediately
+     * instead of stale-but-fresh for up to HEARTBEAT_STALE_MS. An OS
+     * kill skips onDestroy, so the staleness threshold is still the
+     * backstop for that case. */
+    private void clearHeartbeat() {
+        try {
+            getSharedPreferences(HEARTBEAT_PREFS, MODE_PRIVATE).edit().clear().apply();
+        } catch (Exception ignored) {
+        }
     }
 
     // ---- sampling / filtering constants ----
@@ -188,10 +241,13 @@ public class RiderLocationService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
-        sRunning = true;
-        sInstance = this;
         executor = Executors.newSingleThreadExecutor();
         createNotificationChannel();
+        // Heartbeat starts immediately: the plugin must see the service
+        // alive from the moment it exists, not only after the first fix
+        // (a stationary rider may produce no fixes for minutes).
+        heartbeatHandler = new Handler(Looper.getMainLooper());
+        heartbeatHandler.post(heartbeatTick);
     }
 
     @Override
@@ -231,15 +287,6 @@ public class RiderLocationService extends Service {
                     return null;
                 }
             });
-            liveSocket.setEventSink((event, data) -> {
-                LiveEventSink sink = sLiveEventSink;
-                if (sink == null) return;
-                try {
-                    sink.onLiveEvent(event, data);
-                } catch (Exception e) {
-                    Log.w(TAG, "live event sink failed: " + e.getMessage());
-                }
-            });
             liveSocket.connect(prefs.getString("idToken", ""));
             Log.i(TAG, "live socket enabled for team " + teamId);
             // Re-flush any route points that were queued before a kill/restart.
@@ -259,7 +306,14 @@ public class RiderLocationService extends Service {
 
     @Override
     public void onDestroy() {
-        sRunning = false;
+        if (heartbeatHandler != null) {
+            heartbeatHandler.removeCallbacks(heartbeatTick);
+            heartbeatHandler = null;
+        }
+        // Clean stop: clear the heartbeat so the plugin reads dead at
+        // once. (An OS kill skips onDestroy; the staleness threshold
+        // is the backstop there.)
+        clearHeartbeat();
         if (locationCallback != null && fused != null) {
             try {
                 fused.removeLocationUpdates(locationCallback);
@@ -292,7 +346,6 @@ public class RiderLocationService extends Service {
             if (executor != null) executor.execute(this::flushRouteQueueNow);
         }
         if (executor != null) executor.shutdown();
-        if (sInstance == this) sInstance = null;
         super.onDestroy();
     }
 
