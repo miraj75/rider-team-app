@@ -183,3 +183,261 @@ grant on its own:
   The logic was therefore verified with the in-memory mock test
   (`npm test`, 34/34). `scripts/test-emulator.mjs` is included so the
   same flow can be re-run against real emulators on a normal machine.
+
+## 8. Google (Gmail) sign-in + one-time username (6 Dec 2026)
+
+- Auth screen has a white "Gmail দিয়ে লগইন করুন" button above the
+  username/password form. Android uses the native
+  `@capacitor-firebase/authentication` 7.5.0 plugin (Capacitor 7):
+  `skipNativeAuth: true` in `capacitor.config.json`, so the plugin
+  returns the Google ID token WITHOUT signing into native Firebase
+  Auth, and the WebView JS SDK signs in with
+  `signInWithCredential(GoogleAuthProvider.credential(idToken))`.
+  Web/desktop falls back to the JS SDK redirect flow.
+- After ANY Google sign-in, if the `users/{uid}` profile does not
+  exist, the app shows a username-setup screen (name prefilled from
+  the Google display name; username 3–20 chars, lowercase a–z + 0–9
+  only, live availability check). Entry is blocked until it is set.
+  The profile is created by the same transaction as password signup
+  (username claim + user doc + own team + notifications).
+- USERNAME IS IMMUTABLE: no UI, no API and (via firestore.rules)
+  no write can change `users/{uid}.username` afterwards.
+  Password login (miraj28 / zahir28 / raj28) is untouched.
+- Native requirements (CI): `capacitor/google-services.json`
+  (from the Firebase console — register Android app
+  `com.ciaoitaly.riderteam` with the SHA-1 of
+  `capacitor/debug.keystore`) and the committed debug keystore
+  itself. The workflow copies both into `android/app/`, sets
+  `rgcfaIncludeGoogle = true` (the plugin's Google SDKs are
+  compileOnly without it) and signs debug builds with the committed
+  keystore so the SHA-1 matches the console registration. The
+  workflow FAILS with a clear message if google-services.json is
+  missing. The google-services gradle plugin + classpath are already
+  in Capacitor 7's generated Gradle files.
+- Debug keystore SHA-1: `53:2E:06:01:9A:4F:9C:55:D3:35:E7:43:37:67:A0:DC:AA:51:06:ED`
+  (SHA-256: `BF:17:67:1B:2B:34:85:76:8E:0E:2E:42:E8:D6:36:87:62:67:F3:97:AE:66:07:72:1D:99:9F:A7:53:E6:88:25`).
+  Keystore: PKCS12, alias `androiddebugkey`, storepass/keypass
+  `android`, dname `CN=Rider Team, OU=Rider Team, O=Rider Team, C=IT`.
+  Debug-only — never use it for a Play Store release.
+
+## 9. Map tiles + battery saver (6 Dec 2026)
+
+- CARTO Voyager is DEAD: it now requires an API key and renders
+  "API KEY REQUIRED" watermarks. Default tiles are now the keyless
+  Esri World Street Map
+  (`.../World_Street_Map/MapServer/tile/{z}/{y}/{x}` — Esri uses
+  z/y/x order), OSM standard is the layers-button toggle.
+  Resilience: if the active layer errors on more than 3 tiles, the
+  app switches to OSM once and toasts that the map style changed.
+- The battery-saver panel moved from the live-map tab to the Profile
+  tab (same element ids — the engine wiring is unchanged).
+
+## 10. Big map + OSM.de tiles + two-layer route (6 Dec 2026)
+
+- Tiles: default is now tile.openstreetmap.de (OSM Carto style,
+  keyless). Tested live on a real Rome z15 tile: white background,
+  green parks, pale buildings, yellow main roads — closest free
+  style to the clean reference map. Esri was dropped (washed-out
+  beige). CARTO fastly light_all returns blank white tiles,
+  Wikimedia osm-intl is HTTP 403, OSM standard is 403-blocked from
+  this VM (usage-policy block) but stays as the layers-toggle /
+  tileerror fallback for phones. Google/Apple tiles need a key.
+- Layout (the white-gap bug): the battery-saver move left the live
+  tab at a fixed 56dvh map + an empty rider list below it. Now
+  #mainView is a flex column (height 100dvh), the active tab fills
+  the rest and scrolls internally, and .map-wrap is flex:1 — the
+  map fills the tab. invalidateSize() runs on tab switch, on
+  enterApp (+100ms) and on window resize.
+- Radius pill is now a static bar at the bottom of the map tab,
+  directly above the bottom nav (same ids). Rider list is a
+  bottom-sheet overlay on the map (handle bar, scrollable,
+  max-height 32dvh) — same ids and row content.
+- Route line (today's route + navigate): two-layer blue — #7fb3ff
+  weight 9 underlay + #1a73e8 weight 5 core (drawRoute helper).
+  OSRM road-snapping, raw fallback and direction arrows unchanged.
+
+## 11. MapLibre GL JS migration (6 Dec 2026)
+
+- Leaflet + raster tiles are GONE (no `leaflet` string left in the
+  app). Map engine is now MapLibre GL JS **4.7.1** (v4 keeps WebGL1
+  support for older Android WebViews; v5+ needs WebGL2), vendored
+  locally at `public/vendor/maplibre-gl.js` + `maplibre-gl.css`
+  (no CDN — the app must work in the Android WebView reliably).
+  Installed via `npm install maplibre-gl@4` in the project root.
+- Style: a real vector Style JSON, `public/positron-custom.json`,
+  built from OpenFreeMap Positron by `scripts/build-map-style.mjs`
+  (re-run it to rebuild from the live Positron style) with the
+  user's exact light colour table — background #F8F9FA, local roads
+  #FFFFFF with #DADCE0 outlines, residential #F8F9FA, main roads
+  #FDE293, highways #F9AB00, buildings #F1F3F4, parks #C8EFD2,
+  forests #B7E1C0, grass #DDF3E2, water #AECBFA, road labels
+  #3C4043, secondary labels #70757A. No CSS filter — actual paint
+  properties. Added a `highway_minor_casing` layer (white local
+  roads with #DADCE0 outline) and `landcover_grass` /
+  `landuse_grass` layers the base style lacks. LIGHT THEME ONLY —
+  no dark mode. Verified by `scripts/check-map-style.mjs` (23
+  colour assertions) and the official style-spec validator
+  (@maplibre/maplibre-gl-style-spec, 0 errors).
+- Provider is one constant per style in app.js (`MAP_STYLE_CUSTOM`
+  = local positron-custom.json, `MAP_STYLE_BRIGHT` =
+  https://tiles.openfreemap.org/styles/bright). The layers button
+  toggles custom ↔ bright via `setStyle()`; custom sources/layers
+  are re-applied on every `style.load` from S state. A 12 s
+  watchdog switches to the other style once if a style fails to
+  load, instead of a blank map. Attribution: OpenFreeMap + ©
+  OpenStreetMap contributors (compact control).
+- Both maps are MapLibre now (`initMap`, `initHistoryMap`):
+  geofence is a 64-point GeoJSON circle polygon (fill 0.06 +
+  outline), own position is a GeoJSON point with halo + core
+  circle layers, rider name markers are HTML markers (same pills),
+  routes are GeoJSON LineString sources with the two-layer blue
+  (#7fb3ff width 9 underlay + #1A73E8 width 5 core), direction
+  arrows are rotated HTML markers, start/end are default markers
+  with popups. Original GPS coordinates are preserved in the
+  stored track; OSRM road-snapping + raw fallback unchanged.
+  `map.resize()` replaces Leaflet's `invalidateSize()` (tab
+  switch, enterApp +100 ms, window resize).
+- Layout unchanged (map flex:1, rider bottom-sheet, radius bar
+  above the bottom nav, battery saver in Profile). No native /
+  workflow changes — web-only, so installed apps pick this up on
+  reload and no new APK is needed for the map swap.
+- Unverified: real-phone WebGL rendering is the final gate — the
+  user checks on his phone. If a very old phone has no WebGL at
+  all, map creation shows a toast instead of crashing.
+
+## 12. Map quality fix — road hierarchy + missing blue dot (6 Dec 2026)
+
+### Road hierarchy (style rebuilt from the live Positron style)
+- Verified against a REAL Torpignattara z14 vector tile (decoded
+  20261122_124456_pt): transportation classes are motorway / trunk /
+  primary / secondary / tertiary / minor / service / track / path;
+  residential + living-street + pedestrian are class `minor` with a
+  subclass; footway/cycleway are class `path`.
+- The old style painted primary AND secondary AND tertiary all yellow
+  (#FDE293) through one `highway_major` pair — in a dense Roman
+  neighbourhood that made the whole map yellow. Now one casing+inner
+  pair per class, in hierarchy order (tertiary < secondary < primary
+  < trunk < motorway): motorway + trunk #F9AB00 (muted, narrower
+  widths than before — old motorway inner went to 30 px at z20),
+  primary #FDE293, secondary very pale grey #EDEFF1 with a clear
+  #DADCE0 outline, tertiary / minor / service / track WHITE #FFFFFF
+  with #DADCE0 outlines, path thin light grey. Only major roads look
+  yellow. Widths are zoom-scaled (interpolate): z10-11 city + major
+  roads, z12-13 main roads + neighbourhoods, z14-15 local + residential
+  streets (minor appears only from z13.5), z16-18 buildings + small
+  streets + detailed names.
+- Parks #DDF3E2 (soft mint), forests #C8EFD2 (swapped from the
+  previous round, per the new spec), grass #DDF3E2, water #AECBFA,
+  buildings #F1F3F4, background #F8F9FA.
+- Labels: `highway-name-major` now covers primary + trunk only
+  (z12+); new `highway-name-secondary` for secondary + tertiary
+  (z13+); minor street names from z14.5 (was z15), path names z15;
+  new `label_neighbourhood` layer (suburb / quarter / neighbourhood,
+  z12+, #70757A) — the base style only labelled those via the
+  uppercase-italic `label_other`. Text sizes grow with zoom;
+  `text-allow-overlap` stays false everywhere (MapLibre collision
+  handling). Verified by `scripts/check-map-style.mjs` (29 colour +
+  hierarchy assertions, 67 layers) and `validateStyleMin` (0 errors;
+  note: the full `validate()` in style-spec 27.1.0 throws an internal
+  TypeError on the UPSTREAM base Positron style too — a validator
+  issue, not a style issue).
+
+### Missing blue dot — ROOT CAUSE (found by code inspection)
+- The dot's code was correct in isolation: source update path
+  (watch fix → renderRiders → refreshMyDot; style.load → re-add),
+  [lng, lat] order, layer order (dot above geofence) and style-load
+  survival were all verified OK. The dot was empty because `S.myPos`
+  was null — the dot source is created empty and only filled when a
+  fix exists, while the geofence fell back to a hardcoded Rome
+  [41.9, 12.5] centre, which is exactly the state the user saw
+  (blue outlined circle, no dot).
+- `S.myPos` had only ONE source: `navigator.geolocation.watchPosition`
+  in the WebView (no @capacitor/geolocation plugin is installed), and
+  nothing fed the native background service's real GPS fixes back
+  into the map — even though the service posts fixes to Firestore
+  every 60 s and `getliveteam` already returns them as `myLocation`.
+- Fixes (web-only, live via Hosting): (1) `refreshLive` now uses the
+  server's fresh copy of my location (<10 min old) for the dot +
+  geofence when the WebView GPS has no fix; (2) last-known position
+  is persisted to localStorage on every fix and restores the dot /
+  camera / geofence on cold start; (3) the dot is now glow + white
+  ring + #1A73E8 core, with a SEPARATE accuracy circle (from GPS
+  accuracy) and a SEPARATE geofence circle — all moved to the top of
+  the layer stack after every style load; (4) heading arrow (rotated
+  triangle) while moving with a heading; (5) a "no location" banner
+  with a retry action (native permission request + watch restart)
+  instead of a fake location — shown when no real position exists
+  at all; (6) NO hardcoded Rome coordinates anywhere in production
+  (map centres on the last-known real position, else a world view
+  [0, 0] z2 until a fix arrives).
+- Follow mode: the camera follows the rider (easeTo, zoom preserved,
+  min z15); a manual drag turns following off; the My Location
+  button re-enables it and flies to the real position (zoom 16).
+- Recommended follow-up (needs a native build, blocked on the pending
+  google-services.json + APK rebuild): install @capacitor/geolocation
+  as the primary foreground GPS source, so the dot no longer depends
+  on the WebView geolocation prompt at all.
+- Unverified: real-phone GPS fix, dot visibility on the phone, My
+  Location button, and zoom behaviour on a device — the VM has no
+  Android device or headless browser; the user checks on his phone.
+
+## 12. Blue dot as a DOM marker + station / district labels (6 Dec, ~03:20)
+
+- ROOT CAUSE of the still-missing blue dot (03:09 screenshot, Delivery
+  OFF): the position pipeline was NOT broken — `startGeoWatch()` runs at
+  `enterApp()` regardless of delivery, and `bestPos()` falls back live
+  fix → server copy (<10 min) → last-known position in localStorage
+  (<24 h). Proof: the geofence circle (drawn from the SAME `bestPos()`
+  in the SAME `ensureLiveOverlays`/`renderRiders` call chain) WAS
+  visible. The dot existed ONLY as WebGL canvas circle layers
+  (`my-dot` GeoJSON source), dropped on every style reload and
+  re-created only from the `style.load` handler — on the real phone it
+  never rendered across two implementations, with no fallback and no
+  error. Fix: the dot is now a DOM `Marker` (white ring + #1A73E8 core
+  + glow, `.my-dot-marker` in style.css) — DOM markers sit above the
+  canvas and survive style changes, the same mechanism as the rider
+  name pills, which DO render on this phone. Canvas `my-dot` layers
+  removed; accuracy + geofence stay separate canvas circles.
+  `refreshMyDot` is now also called directly in the watch callback
+  (not only via renderRiders), and overlays are re-asserted on the map
+  `load` event as well as `style.load`.
+- LABELS (real OpenFreeMap Rome tiles z11–z14 decoded with
+  @mapbox/vector-tile): stations live in source-layer `poi`,
+  class `railway`, subclasses `subway` (metro: Termini rank 1, Spagna,
+  Colosseo, Lodi, Pigneto…), `station` (Roma Termini rank 1, Roma
+  Tiburtina, Roma Nomentana…), `halt` (Due Ponti, Fidene…); tram stops
+  excluded (26 in one z14 tile — too noisy); the z11 tile has NO poi
+  layer, so stations first appear at z12. New layers: blue circle +
+  white "M" for metro (z12), white circle + blue outline for railway
+  stations (z13), station name label (z12, rank-sorted so Termini
+  wins collisions; local `name` field — the base style's name:en-first
+  coalesce would label Roma Termini as just "Rome"). Neighbourhoods
+  are `place` suburb/quarter/neighbourhood (z12); big districts now
+  from z11 (`label_suburb_early`, rank ≤ 12: Centocelle, Alessandrino,
+  EUR, Cinecittà, Vatican suburb…); Vatican City is `place` country
+  rank 3 + suburb rank 11, named "Civitas Vaticana - Città del
+  Vaticano" in the tiles. Road names one zoom earlier: major
+  (motorway/primary/trunk) z11, secondary/tertiary z12, minor z14.
+- Road hierarchy unchanged (only motorway/trunk/primary yellow-family;
+  secondary #EDEFF1; local white; parks #DDF3E2; forests #C8EFD2).
+- Unverified: real-phone GPS fix with Delivery off/on, dot visibility,
+  station/district labels on the phone — the VM has no Android device
+  or headless browser; the user checks on his phone.
+
+## §13 — Home cleanup + district labels at z11 + collapsible route page + visible route line (2026-12-06 03:35)
+- HOME PAGE: the layers-toggle button (top-left) and the rider bottom-sheet bar are REMOVED from the live-map tab (user request). Rider markers on the map (tap opens the rider card) still work; the full members list lives in the Team tab. The map stays on the custom Positron style permanently (the style-failure watchdog can still fall back to bright if the custom style fails to load, instead of a blank map).
+- AREA NAMES AT ZOOM-OUT (real tile data re-decoded): at z11 the Rome tile's suburbs are ranked 11–24 (Centocelle 13, EUR 17, Tor Vergata 20, Cinecittà 21, Alessandrino 23) — the old rank ≤ 12 cutoff showed only Don Bosco + Vatican, which is exactly what the user's screenshot showed. `label_suburb_early` now allows rank ≤ 24 with `symbol-sort-key` = rank; `label_neighbourhood` also sorts by rank. Torpignattara is class `quarter`, rank 19, and only exists in the tiles from z14 — it is covered by `label_neighbourhood`, never by the z11 layer (the tiles simply do not contain it at z11).
+- ROUTE PAGE: the map now fills the whole page; the summary is ONE compact line overlaid at the bottom of the map (date • rider • km • stops • minutes + ▴); tapping it expands the full details sheet (date + rider pickers, দেখুন button, stats, stops list). Collapsed by default. All existing ids kept.
+- ROUTE LINE ROOT CAUSE: the history route overlays were created ONLY on the history map's `style.load` event — a single trigger, unlike the live map which re-asserts overlays on `load`, on every renderRiders() (every 15 s + every GPS fix). `setRouteData` silently early-returned whenever the style/source was not ready at the exact moment loadHistory ran, and nothing retried it — so the stats, DOM pins and direction arrows rendered (they don't depend on the style) while the line never appeared. A second defect: `fitBounds` ran while the history tab was hidden (0-size container) in the enterApp loadHistory, producing a garbage camera (start pin at the screen edge). Fix: `setRouteData` is self-healing (recreates the layers if the source is missing); overlays are re-asserted in loadHistory before setting the route, on the map `load` event, and on tab switch (with an immediate re-fit to the last route); `fitBounds` only runs when the tab is visible and sized; OSRM match now has a 15 s timeout so a hung request can't block later loads; line is now white casing (13) + light-blue underlay (10) + #1A73E8 core (6). OSRM snapping + raw fallback, start/end markers, direction arrows unchanged; never a straight line.
+- Unverified: route-line visibility, label density at z11–12, and the collapsible summary on a real phone — the VM has no Android device or headless browser; the user checks on his phone.
+
+## §14 — Proximity alerts as real phone notifications with road + direction (2026-12-06 03:53)
+- USER ASK: the proximity alert must come to the PHONE (system notification shade), sound ONCE, and show more than the name — which road the teammate is on and which direction they are going.
+- ENRICHED TEXT (one builder, used by web engine, native service and the Firestore bell item): `formatNearbyAlert(name, distanceM, road, speed, heading)` in public/firebase-api.js — e.g. "Raj তোমার কাছে আছে (৩০৬ মি) • Via Casilina-তে • উত্তর দিকে যাচ্ছে". Road = Nominatim reverse-geocode (free, no key, 5 s timeout, 5-min cache by rounded coords; any failure degrades to name + distance, never breaks/delays the alert). Direction = GPS heading -> Bengali 8-point compass; speed < 0.5 m/s or no heading -> "দাঁড়িয়ে আছে". `heading` is now stored in locations/{uid} on both sides (web: pos.coords.heading; native: Location.getBearing()).
+- NOTIFICATION ID: `proximityNotifId(uid)` — Java String.hashCode-compatible, `3000 + ((h & 0x7fffffff) % 100000)` — the SAME id per teammate on the web side (@capacitor/local-notifications schedule) and the native side (NotificationManager.notify), so the two engines can never stack two notifications or two sounds for the same teammate.
+- WEB SIDE (app open): @capacitor/local-notifications@7.0.7 installed in capacitor/ (cap sync finds all 3 plugins). app.js posts the system notification on every enriched proximity event (sendLocation nearby + refreshLive path) with a client-side 5-min per-teammate cooldown (sound once); the server-side 5-min cooldown gates the Firestore text too (nearby[].text is null while cooling down, so the client toasts/sounds at most once per window). Falls back to toast only when the plugin is absent or permission denied — never crashes.
+- NATIVE SIDE (background/locked): FirestoreRest gained a ProximityListener; on each proximity event it (1) writes the enriched Firestore item FOR the teammate (about me: my road + my direction) and (2) calls the listener with the enriched text ABOUT the teammate (their road + their direction, from their location doc) — RiderLocationService posts it via NotificationManager on a dedicated channel `rider_proximity` (IMPORTANCE_DEFAULT, sound on), setOnlyAlertOnce(true), auto-cancel on tap, PendingIntent opens the app. The foreground service's own persistent notification stays on its IMPORTANCE_LOW silent channel. Android 13+: POST_NOTIFICATIONS is now in the workflow manifest injection + requested at runtime when Delivery turns on (local-notifications requestPermissions); a denial only means toasts, never blocks tracking; the native post also guards the permission + catches SecurityException.
+- PERMISSION: POST_NOTIFICATIONS added to .github/workflows/build-apk.yml manifest step.
+- TESTS: 76 passed (48 + 28 new: compass 0/45/90/135/180/225/270/315/359/22/23, direction stationary/moving, format with/without road, notif-id stability/range, Nominatim stub incl. cache + failure paths, enriched updateLocation flow, cooldown suppression, failing-geocoder fallback, stationary teammate).
+- BLOCKER (native part): the background system notification only ships in a NEW APK — CI is still blocked on the missing capacitor/google-services.json (user has not sent it yet). The web part (enriched toast + bell + local notification while the app is open) is live via Hosting.
+- Unverified: system notification appearance + sound, the POST_NOTIFICATIONS prompt, and background delivery on a real Android device — the VM has no device; the user checks on his phone.

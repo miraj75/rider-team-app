@@ -58,9 +58,16 @@ service cloud.firestore {
     // `outgoing` lists, which they may do only for those two fields and
     // only if they own a team (the authoritative membership lives in the
     // teams doc, which only its owner can write).
+    // USERNAME IMMUTABILITY (2026-12-06): the username is set once at
+    // signup / Google setup and can NEVER change afterwards. An update
+    // by the owner must keep `username` identical; the team-owner
+    // branch can only touch `teams`/`outgoing` anyway, so it cannot
+    // change the username either. There is no API or UI that edits it.
     match /users/{uid} {
       allow read: if signedIn();
-      allow create, update: if isMe(uid)
+      allow create: if isMe(uid);
+      allow update: if (isMe(uid)
+          && request.resource.data.username == resource.data.username)
         || (signedIn()
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['teams', 'outgoing'])
           && exists(/databases/$(database)/documents/teams/$(request.auth.uid)));
