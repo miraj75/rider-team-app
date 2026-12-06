@@ -53,6 +53,67 @@ jobs:
           if [ ! -d android ]; then npx cap add android; fi
           npx cap sync android
 
+      # Google Sign-In (native @capacitor-firebase/authentication):
+      # the Firebase Android app needs google-services.json + the
+      # committed debug keystore, and the auth plugin needs its Google
+      # SDKs linked (rgcfaIncludeGoogle — compileOnly by default).
+      # google-services.json does NOT exist yet: create it in the
+      # Firebase console (register Android app com.ciaoitaly.riderteam
+      # with the SHA-1 of capacitor/debug.keystore) and commit it as
+      # capacitor/google-services.json. The debug build is signed with
+      # the committed keystore so its SHA-1 matches the registration.
+      # NOTE: the generated project-level build.gradle already carries
+      # the google-services classpath, and app/build.gradle already
+      # applies the google-services plugin when google-services.json
+      # exists — the script below asserts both and adds them if absent.
+      - name: Set up Firebase Android (google-services + debug keystore)
+        working-directory: capacitor
+        run: |
+          python3 - <<'PY'
+          import pathlib, shutil, sys
+          gs = pathlib.Path('google-services.json')
+          ks = pathlib.Path('debug.keystore')
+          missing = [str(p) for p in (gs, ks) if not p.exists()]
+          if missing:
+              print('ERROR: missing required Firebase Android file(s): ' + ', '.join(missing))
+              print('Create google-services.json in the Firebase console (Android app com.ciaoitaly.riderteam, SHA-1 of capacitor/debug.keystore) and commit it as capacitor/google-services.json.')
+              sys.exit(1)
+          shutil.copyfile(gs, 'android/app/google-services.json')
+          shutil.copyfile(ks, 'android/app/debug.keystore')
+          # Link the auth plugin's Google SDKs (compileOnly by default).
+          vg = pathlib.Path('android/variables.gradle')
+          s = vg.read_text()
+          if 'rgcfaIncludeGoogle' not in s:
+              s = s.rstrip()
+              assert s.endswith('}'), 'variables.gradle has an unexpected shape'
+              s = s[:-1] + '    rgcfaIncludeGoogle = true\n}\n'
+              vg.write_text(s)
+          print('rgcfaIncludeGoogle set:', 'rgcfaIncludeGoogle = true' in vg.read_text())
+          # google-services classpath on the project-level build file.
+          bg = pathlib.Path('android/build.gradle')
+          t = bg.read_text()
+          if 'com.google.gms:google-services' not in t:
+              t = t.replace("classpath 'com.android.tools.build:gradle:8.7.2'",
+                            "classpath 'com.android.tools.build:gradle:8.7.2'\n        classpath 'com.google.gms:google-services:4.4.2'")
+              bg.write_text(t)
+          print('google-services classpath present:', 'com.google.gms:google-services' in bg.read_text())
+          # Sign debug builds with the committed keystore so the SHA-1
+          # matches the Firebase Android app registration.
+          ab = pathlib.Path('android/app/build.gradle')
+          a = ab.read_text()
+          if 'signingConfigs' not in a:
+              a = a.replace('    buildTypes {',
+                  "    signingConfigs {\n        debug {\n            storeFile file('debug.keystore')\n            storePassword 'android'\n            keyAlias 'androiddebugkey'\n            keyPassword 'android'\n        }\n    }\n    buildTypes {", 1)
+              ab.write_text(a)
+          a = ab.read_text()
+          if 'signingConfig signingConfigs.debug' not in a:
+              a = a.replace('    buildTypes {\n        release {',
+                  '    buildTypes {\n        debug {\n            signingConfig signingConfigs.debug\n        }\n        release {', 1)
+              ab.write_text(a)
+          print('debug signingConfig present:', 'signingConfig signingConfigs.debug' in ab.read_text())
+          print('google-services apply present:', 'com.google.gms.google-services' in ab.read_text())
+          PY
+
       # Capacitor's generated AndroidManifest declares no location
       # permission, so the WebView geolocation request fails silently:
       # no system prompt, no fix, no error shown. Inject foreground
@@ -76,6 +137,7 @@ jobs:
               '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />',
               '<uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />',
               '<uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />',
+              '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
           ]
           for perm in perms:
               if perm not in s:
