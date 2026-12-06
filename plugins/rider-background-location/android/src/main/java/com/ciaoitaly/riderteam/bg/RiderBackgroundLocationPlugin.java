@@ -24,10 +24,15 @@ import com.getcapacitor.annotation.PermissionCallback;
  * Capacitor bridge for the Rider Team background location service.
  *
  * Methods (called from public/app.js via window.Capacitor):
- *   start({uid, username, idToken, refreshToken, apiKey, alertRadius})
- *   stop() / isRunning()
+ *   start({uid, username, idToken, refreshToken, apiKey, alertRadius, wsUrl, teamId})
+ *   stop() / isRunning() / getLiveStatus() / refreshLiveToken({idToken})
  *   requestFineLocation() / requestBackgroundLocation()
  *   openBatteryOptimizationSettings() / openAppSettings()
+ *
+ * Live events (JS: plugin.addListener('liveLocation' | 'liveState' | 'liveJoin' |
+ * 'liveLeave' | 'liveError', cb)) forward the Durable Object room broadcasts
+ * while the app is open. No listener is required: the service keeps the latest
+ * teammate positions in memory and getLiveStatus() reports them.
  *
  * The service itself (RiderLocationService) does the work; this class
  * only validates + persists the start parameters, asks for runtime
@@ -36,6 +41,15 @@ import com.getcapacitor.annotation.PermissionCallback;
  * background location — the user must pick it in Settings) and the
  * "ignore battery optimisations" prompt (otherwise Android may kill
  * the service while the phone is idle).
+ *
+ * wsUrl/teamId are OPTIONAL: when both are given, the service sends live
+ * fixes over the WebSocket to the team's Durable Object room and uses
+ * Firestore only for batched route history. When either is missing, the
+ * service keeps the original Firestore live path (locations PATCH +
+ * track append + proximity alerts) so the app works before the Worker
+ * exists. wsUrl is the Worker base (e.g. wss://&lt;worker-domain&gt;) — the
+ * service appends /room/&lt;teamId&gt;?token=... itself; a full room URL is
+ * also accepted as-is.
  */
 @CapacitorPlugin(
         name = "RiderBackgroundLocation",
@@ -68,8 +82,17 @@ public class RiderBackgroundLocationPlugin extends Plugin {
         String refreshToken = call.getString("refreshToken");
         String apiKey = call.getString("apiKey");
         Integer alertRadius = call.getInt("alertRadius", 500);
+        // Optional live-socket config: both or neither.
+        String wsUrl = call.getString("wsUrl", "");
+        String teamId = call.getString("teamId", "");
+        if (wsUrl == null) wsUrl = "";
+        if (teamId == null) teamId = "";
         if (uid == null || username == null || idToken == null || refreshToken == null || apiKey == null) {
             call.reject("start: uid, username, idToken, refreshToken and apiKey are required");
+            return;
+        }
+        if ((wsUrl.isEmpty()) != (teamId.isEmpty())) {
+            call.reject("start: wsUrl and teamId must be given together (or neither, for the Firestore live path)");
             return;
         }
         prefs().edit()
@@ -79,8 +102,20 @@ public class RiderBackgroundLocationPlugin extends Plugin {
                 .putString("idToken", idToken)
                 .putString("refreshToken", refreshToken)
                 .putString("apiKey", apiKey)
+                .putString("wsUrl", wsUrl)
+                .putString("teamId", teamId)
                 .putInt("alertRadius", alertRadius != null ? alertRadius : 500)
                 .apply();
+        // Forward room broadcasts to JS listeners while the bridge is alive.
+        // The service guards the sink itself (null-safe, exception-safe);
+        // when the app is closed the sink simply has no listeners.
+        RiderLocationService.setLiveEventSink((event, data) -> {
+            try {
+                if (getBridge() == null) return;
+                notifyListeners(event, JSObject.fromJSONObject(data));
+            } catch (Exception ignored) {
+            }
+        });
         Intent intent = new Intent(getContext(), RiderLocationService.class);
         intent.setAction(RiderLocationService.ACTION_START);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -90,15 +125,58 @@ public class RiderBackgroundLocationPlugin extends Plugin {
         }
         JSObject ret = new JSObject();
         ret.put("started", true);
+        ret.put("live", !wsUrl.isEmpty());
         call.resolve(ret);
     }
 
     @PluginMethod
     public void stop(PluginCall call) {
+        RiderLocationService.setLiveEventSink(null);
         prefs().edit().putBoolean(KEY_RUNNING, false).apply();
         getContext().stopService(new Intent(getContext(), RiderLocationService.class));
         JSObject ret = new JSObject();
         ret.put("stopped", true);
+        call.resolve(ret);
+    }
+
+    /** Push a fresh Firebase ID token into the running live socket (JS side, while the app is open).
+     * The socket normally refreshes itself via the Secure Token API, so this is a proactive top-up,
+     * not a requirement. Persists the token either way. */
+    @PluginMethod
+    public void refreshLiveToken(PluginCall call) {
+        String idToken = call.getString("idToken");
+        if (idToken == null || idToken.isEmpty()) {
+            call.reject("refreshLiveToken: idToken is required");
+            return;
+        }
+        RiderLocationService.refreshLiveToken(idToken);
+        JSObject ret = new JSObject();
+        ret.put("updated", true);
+        call.resolve(ret);
+    }
+
+    /** Live-socket status: whether the service runs, whether the WS path is configured/connected,
+     * how many route points are queued for the batched Firestore upload, and the latest known
+     * teammate positions (from room broadcasts). Works even with no JS listener attached. */
+    @PluginMethod
+    public void getLiveStatus(PluginCall call) {
+        boolean persisted = prefs().getBoolean(KEY_RUNNING, false);
+        String wsUrl = prefs().getString("wsUrl", "");
+        JSObject ret = new JSObject();
+        ret.put("running", RiderLocationService.sRunning);
+        ret.put("persisted", persisted);
+        ret.put("liveConfigured", RiderLocationService.isLiveConfigured()
+                || (wsUrl != null && !wsUrl.isEmpty()));
+        ret.put("liveConnected", RiderLocationService.isLiveConnected());
+        ret.put("queuedPoints", RiderLocationService.getQueuedPointCount());
+        com.getcapacitor.JSArray teammates = new com.getcapacitor.JSArray();
+        try {
+            for (org.json.JSONObject mate : RiderLocationService.getLatestTeammates()) {
+                teammates.put(JSObject.fromJSONObject(mate));
+            }
+        } catch (Exception ignored) {
+        }
+        ret.put("teammates", teammates);
         call.resolve(ret);
     }
 

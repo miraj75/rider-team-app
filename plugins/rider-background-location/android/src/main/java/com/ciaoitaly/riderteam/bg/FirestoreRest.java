@@ -304,6 +304,156 @@ public class FirestoreRest {
         }
     }
 
+    /** Public token refresh for the live socket: exchange the stored refresh token and return the fresh ID token (null on failure). Persists the new tokens, like the internal refresh. */
+    public synchronized String refreshIdToken() {
+        if (!refreshToken()) return null;
+        return (idToken == null || idToken.isEmpty()) ? null : idToken;
+    }
+
+    /** All uids that share a team with me — public so the service can compute sharedWith once per route batch instead of once per fix. */
+    public Set<String> getSharedWith(String uid) {
+        return computeSharedWith(uid);
+    }
+
+    /** One recorded route point, in upload order. Speed is -1 when the GPS reported none. */
+    public static class TrackPoint {
+        public final double lat;
+        public final double lng;
+        public final double speed;
+        public final long ts;
+
+        public TrackPoint(double lat, double lng, double speed, long ts) {
+            this.lat = lat;
+            this.lng = lng;
+            this.speed = speed;
+            this.ts = ts;
+        }
+    }
+
+    private static JSONObject trackPointJson(TrackPoint p) throws Exception {
+        JSONObject pointFields = new JSONObject();
+        pointFields.put("lat", dblVal(p.lat));
+        pointFields.put("lng", dblVal(p.lng));
+        pointFields.put("ts", intVal(p.ts));
+        pointFields.put("speed", p.speed >= 0 ? dblVal(p.speed) : nullVal());
+        return mapVal(pointFields);
+    }
+
+    private static String utcDateOf(long ts) {
+        SimpleDateFormat fmt = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
+        fmt.setTimeZone(TimeZone.getTimeZone("UTC"));
+        return fmt.format(new Date(ts));
+    }
+
+    /**
+     * Upload a BATCH of recorded route points to tracks/{uid_YYYY-MM-DD}, in order, as ONE commit per
+     * UTC day (appendMissingElements for the whole batch + one totalKm increment). The winding path is
+     * preserved exactly: the stored points are the recorded fixes, never a chord between start and end.
+     * Returns true only if every day-group committed. On failure the caller keeps the points queued.
+     */
+    public boolean uploadTrackBatch(String uid, String username, List<TrackPoint> points, List<String> sharedList) {
+        if (points == null || points.isEmpty()) return true;
+        try {
+            // Group by UTC day, preserving order (a batch can straddle midnight).
+            List<List<TrackPoint>> groups = new ArrayList<>();
+            List<String> groupDates = new ArrayList<>();
+            for (TrackPoint p : points) {
+                String date = utcDateOf(p.ts);
+                if (!groups.isEmpty() && groupDates.get(groupDates.size() - 1).equals(date)) {
+                    groups.get(groups.size() - 1).add(p);
+                } else {
+                    List<TrackPoint> g = new ArrayList<>();
+                    g.add(p);
+                    groups.add(g);
+                    groupDates.add(date);
+                }
+            }
+            for (int gi = 0; gi < groups.size(); gi++) {
+                List<TrackPoint> group = groups.get(gi);
+                String date = groupDates.get(gi);
+                if (!uploadTrackDayGroup(uid, username, group, date, sharedList)) return false;
+            }
+            return true;
+        } catch (Exception e) {
+            Log.w(TAG, "uploadTrackBatch error: " + e.getMessage());
+            return false;
+        }
+    }
+
+    private boolean uploadTrackDayGroup(String uid, String username, List<TrackPoint> group,
+                                        String date, List<String> sharedList) {
+        try {
+            String trackId = uid + "_" + date;
+            // totalKm for this group: distance between consecutive points in the group.
+            double groupKm = 0;
+            for (int i = 1; i < group.size(); i++) {
+                groupKm += haversineKm(group.get(i - 1).lat, group.get(i - 1).lng, group.get(i).lat, group.get(i).lng);
+            }
+            JSONArray values = new JSONArray();
+            for (TrackPoint p : group) values.put(trackPointJson(p));
+
+            JSONObject track = getDoc("tracks", trackId);
+            if (track == null) {
+                // First points of the day: create the doc (totalKm = in-group distance, like the web client
+                // which starts at 0 and increments per append).
+                JSONObject fields = new JSONObject();
+                fields.put("uid", strVal(uid));
+                fields.put("username", strVal(username));
+                fields.put("date", strVal(date));
+                fields.put("points", new JSONObject().put("arrayValue", new JSONObject().put("values", values)));
+                fields.put("totalKm", dblVal(groupKm));
+                fields.put("sharedWith", arrVal(sharedList));
+                return createDoc("tracks", trackId, fields);
+            }
+            // Existing doc: add the leg from the last stored point to the first new point.
+            JSONObject fields = fieldsOf(track);
+            JSONObject pointsVal = fields != null ? fields.optJSONObject("points") : null;
+            JSONObject pointsArr = pointsVal != null ? pointsVal.optJSONObject("arrayValue") : null;
+            JSONArray existing = pointsArr != null ? pointsArr.optJSONArray("values") : null;
+            double addKm = groupKm;
+            if (existing != null && existing.length() > 0) {
+                JSONObject lastPoint = existing.optJSONObject(existing.length() - 1);
+                JSONObject mapValue = lastPoint != null ? lastPoint.optJSONObject("mapValue") : null;
+                JSONObject pf = mapValue != null ? mapValue.optJSONObject("fields") : null;
+                if (pf != null) {
+                    Double la = getDouble(pf, "lat");
+                    Double ln = getDouble(pf, "lng");
+                    if (la != null && ln != null) {
+                        addKm += haversineKm(la, ln, group.get(0).lat, group.get(0).lng);
+                    }
+                }
+            }
+            JSONObject transform = new JSONObject();
+            transform.put("document", DOC_PREFIX + "tracks/" + trackId);
+            JSONArray transforms = new JSONArray();
+            JSONObject append = new JSONObject();
+            append.put("fieldPath", "points");
+            append.put("appendMissingElements", new JSONObject().put("values", values));
+            transforms.put(append);
+            JSONObject inc = new JSONObject();
+            inc.put("fieldPath", "totalKm");
+            inc.put("increment", dblVal(addKm));
+            transforms.put(inc);
+            transform.put("fieldTransforms", transforms);
+            JSONArray writes = new JSONArray();
+            writes.put(new JSONObject().put("transform", transform));
+            if (!commitWrites(writes)) return false;
+            // Keep sharedWith fresh on the track (best effort).
+            List<String> existingShared = getStringArray(fieldsOf(track), "sharedWith");
+            if (!new HashSet<>(existingShared).equals(new HashSet<>(sharedList))) {
+                JSONObject f = new JSONObject();
+                f.put("sharedWith", arrVal(sharedList));
+                List<String> m = new ArrayList<>();
+                m.add("sharedWith");
+                patchDoc("tracks", trackId, f, m);
+            }
+            return true;
+        } catch (Exception e) {
+            Log.w(TAG, "uploadTrackDayGroup error: " + e.getMessage());
+            return false;
+        }
+    }
+
     /* ================= Firestore value helpers ================= */
 
     private static JSONObject strVal(String s) throws Exception {
